@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.health import router as health_router
+from app.api.routes_catalog import router as catalog_router
 from app.api.routes_eval import router as eval_router
 from app.api.routes_profile import router as profile_router
 from app.config import get_settings
@@ -47,6 +48,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(profile_router)
     app.include_router(eval_router)
+    app.include_router(catalog_router)
 
     @app.get("/mcp", include_in_schema=False)
     def mcp_placeholder() -> JSONResponse:
