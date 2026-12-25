@@ -2,7 +2,7 @@
 
 Phase 1 tables: users, profiles, api_tokens, restaurants, dishes.
 Phase 3.1 tables: carts, cart_items, cart_mutations.
-Confirmations, orders, and order_items belong to later steps and are deferred.
+Phase 4 tables: order_preview_sessions, confirmations, orders, order_items.
 
 Cart version semantics (for Step 3.3 implementation):
 - No persisted ``carts`` row yet: read-only ``GET /api/cart`` returns an empty
@@ -373,4 +373,209 @@ class CartMutation(Base):
         UniqueConstraint("cart_id", "mutation_id", name="uq_cart_mutations_cart_mutation"),
         CheckConstraint("resulting_version >= 1", name="ck_cart_mutations_version_positive"),
         Index("ix_cart_mutations_cart_id", "cart_id"),
+    )
+
+
+class OrderPreviewSession(Base):
+    """Short-lived preview & independent acknowledgement record (Phase 4).
+
+    A preview session ID is NOT a placeable confirmation ID. A usable
+    ``confirmations`` row is issued only once all required acknowledgements
+    (budget exceedance and/or high-value > 200000 paise) are explicitly recorded.
+    """
+
+    __tablename__ = "order_preview_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    cart_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("carts.id", ondelete="CASCADE"), nullable=False
+    )
+    restaurant_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("restaurants.id", ondelete="RESTRICT"), nullable=False
+    )
+    cart_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    subtotal_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    platform_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    gst_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    prep_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    effective_budget_paise: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    budget_exceeded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    high_value_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    budget_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    high_value_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    invalidated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("cart_version >= 1", name="ck_preview_sessions_cart_version"),
+        CheckConstraint("subtotal_paise > 0", name="ck_preview_sessions_subtotal_pos"),
+        CheckConstraint("delivery_fee_paise = 3000", name="ck_preview_sessions_delivery_fee"),
+        CheckConstraint("platform_fee_paise = 0", name="ck_preview_sessions_platform_fee"),
+        CheckConstraint("gst_paise = 0", name="ck_preview_sessions_gst"),
+        CheckConstraint("total_paise = subtotal_paise + delivery_fee_paise + platform_fee_paise + gst_paise", name="ck_preview_sessions_total"),
+        CheckConstraint("prep_minutes > 0", name="ck_preview_sessions_prep_pos"),
+        CheckConstraint("eta_minutes > prep_minutes", name="ck_preview_sessions_eta_gt_prep"),
+        CheckConstraint("eta_basis IN ('coordinate_estimate', 'city_estimate')", name="ck_preview_sessions_eta_basis"),
+        Index("ix_preview_sessions_user_cart", "user_id", "cart_id", "cart_version"),
+    )
+
+
+class Confirmation(Base):
+    """Single-use expiring confirmation snapshot bound to exact cart state (Phase 4)."""
+
+    __tablename__ = "confirmations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    preview_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("order_preview_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    cart_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("carts.id", ondelete="CASCADE"), nullable=False
+    )
+    restaurant_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("restaurants.id", ondelete="RESTRICT"), nullable=False
+    )
+    cart_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    subtotal_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    platform_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    gst_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    prep_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    budget_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    high_value_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    invalidated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("cart_version >= 1", name="ck_confirmations_cart_version"),
+        CheckConstraint("subtotal_paise > 0", name="ck_confirmations_subtotal_pos"),
+        CheckConstraint("delivery_fee_paise = 3000", name="ck_confirmations_delivery_fee"),
+        CheckConstraint("platform_fee_paise = 0", name="ck_confirmations_platform_fee"),
+        CheckConstraint("gst_paise = 0", name="ck_confirmations_gst"),
+        CheckConstraint("total_paise = subtotal_paise + delivery_fee_paise + platform_fee_paise + gst_paise", name="ck_confirmations_total"),
+        CheckConstraint("prep_minutes > 0", name="ck_confirmations_prep_pos"),
+        CheckConstraint("eta_minutes > prep_minutes", name="ck_confirmations_eta_gt_prep"),
+        CheckConstraint("eta_basis IN ('coordinate_estimate', 'city_estimate')", name="ck_confirmations_eta_basis"),
+        Index("ix_confirmations_user_cart", "user_id", "cart_id", "cart_version"),
+    )
+
+
+class Order(Base):
+    """Immutable placed order snapshot with deterministic lifecycle timestamps (Phase 4).
+
+    Retention policy (DEC-14): ``user_id`` and ``confirmation_id`` both use
+    ``ON DELETE RESTRICT`` so placed orders and their linked confirmation audit
+    records cannot be cascade-deleted. Users and abandoned carts with no placed
+    orders can still be deleted cleanly via ``CASCADE`` on previews and unused
+    confirmations.
+    """
+
+    __tablename__ = "orders"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_number: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    restaurant_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("restaurants.id", ondelete="RESTRICT"), nullable=False
+    )
+    restaurant_name_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    confirmation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("confirmations.id", ondelete="RESTRICT"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PLACED")
+    subtotal_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    platform_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    gst_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    prep_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_minutes: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    eta_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    delivery_address_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    delivery_city_snapshot: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    customer_instructions: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    placed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+    items: Mapped[list["OrderItem"]] = relationship(back_populates="order", passive_deletes=True)
+
+    __table_args__ = (
+        UniqueConstraint("order_number", name="uq_orders_order_number"),
+        UniqueConstraint("confirmation_id", name="uq_orders_confirmation_id"),
+        CheckConstraint(
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="ck_orders_status",
+        ),
+        CheckConstraint("subtotal_paise > 0", name="ck_orders_subtotal_pos"),
+        CheckConstraint("delivery_fee_paise = 3000", name="ck_orders_delivery_fee"),
+        CheckConstraint("platform_fee_paise = 0", name="ck_orders_platform_fee"),
+        CheckConstraint("gst_paise = 0", name="ck_orders_gst"),
+        CheckConstraint("total_paise = subtotal_paise + delivery_fee_paise + platform_fee_paise + gst_paise", name="ck_orders_total"),
+        CheckConstraint("prep_minutes > 0", name="ck_orders_prep_pos"),
+        CheckConstraint("eta_minutes > prep_minutes", name="ck_orders_eta_gt_prep"),
+        CheckConstraint("eta_basis IN ('coordinate_estimate', 'city_estimate')", name="ck_orders_eta_basis"),
+        Index("ix_orders_user_placed", "user_id", "placed_at"),
+    )
+
+
+class OrderItem(Base):
+    """Immutable placed order line-item snapshot (Phase 4)."""
+
+    __tablename__ = "order_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False
+    )
+    dish_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("dishes.id", ondelete="RESTRICT"), nullable=False
+    )
+    dish_name_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    veg_type_snapshot: Mapped[str] = mapped_column(String(16), nullable=False)
+    jain_friendly_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    unit_price_paise_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    order: Mapped["Order"] = relationship(back_populates="items")
+
+    __table_args__ = (
+        CheckConstraint("unit_price_paise_snapshot > 0", name="ck_order_items_price_pos"),
+        CheckConstraint("quantity BETWEEN 1 AND 50", name="ck_order_items_quantity_range"),
+        CheckConstraint("line_total_paise = unit_price_paise_snapshot * quantity", name="ck_order_items_line_total"),
+        Index("ix_order_items_order_id", "order_id"),
     )

@@ -103,11 +103,13 @@ def pg_engine():
     assert url is not None
     _assert_isolated_test_database(url)
 
-    # Full migration lifecycle: 0001 -> 0002 -> 0001 -> 0002
+    # Full migration lifecycle: 0001 -> 0002 -> 0001 -> 0002 -> 0003 -> head (0004)
     _run_alembic("0001_initial_phase1", "upgrade", url)
     _run_alembic("0002_phase3_carts", "upgrade", url)
     _run_alembic("0001_initial_phase1", "downgrade", url)
     _run_alembic("0002_phase3_carts", "upgrade", url)
+    _run_alembic("0003_phase4_orders", "upgrade", url)
+    _run_alembic("0004_phase4_retention", "upgrade", url)
 
     engine = create_engine(
         url,

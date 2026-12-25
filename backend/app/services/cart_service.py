@@ -34,12 +34,21 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import Cart, CartItem, CartMutation, Dish, Profile, Restaurant
+from app.db.models import (
+    Cart,
+    CartItem,
+    CartMutation,
+    Confirmation,
+    Dish,
+    OrderPreviewSession,
+    Profile,
+    Restaurant,
+)
 from app.schemas.cart import (
     MAX_CART_ITEM_QUANTITY,
     CartClearRequest,
@@ -431,6 +440,38 @@ def _persist_mutation_and_commit(
     return response
 
 
+def invalidate_cart_previews_and_confirmations(
+    db: Session,
+    cart_id: uuid.UUID,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> None:
+    """Invalidate active preview sessions & unused confirmations for a cart.
+
+    Caller MUST already hold ``SELECT ... FOR UPDATE`` on ``carts`` (and
+    ``cart_items`` when mutating) to preserve deadlock-free lock ordering:
+    ``carts -> cart_items -> preview/confirmations``.
+    """
+    ts = now_utc or func.now()
+    db.execute(
+        update(OrderPreviewSession)
+        .where(
+            OrderPreviewSession.cart_id == cart_id,
+            OrderPreviewSession.invalidated_at.is_(None),
+        )
+        .values(invalidated_at=ts)
+    )
+    db.execute(
+        update(Confirmation)
+        .where(
+            Confirmation.cart_id == cart_id,
+            Confirmation.used_at.is_(None),
+            Confirmation.invalidated_at.is_(None),
+        )
+        .values(invalidated_at=ts)
+    )
+
+
 def view_cart(
     db: Session,
     user_id: uuid.UUID,
@@ -613,6 +654,7 @@ def mutate_cart(
         if state_changed:
             if not created_now:
                 cart.version = cart.version + 1
+                invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now_utc)
             cart.updated_at = func.now()
             db.flush()
 
@@ -671,6 +713,7 @@ def clear_cart(
             cart.restaurant_id = None
             if not created_now:
                 cart.version = cart.version + 1
+                invalidate_cart_previews_and_confirmations(db, cart.id)
             cart.updated_at = func.now()
             db.flush()
 

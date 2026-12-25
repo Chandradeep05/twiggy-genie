@@ -151,6 +151,8 @@ class _FakeCartDB:
 
     def execute(self, stmt):
         sql = str(stmt)
+        if sql.startswith("UPDATE order_preview_sessions") or sql.startswith("UPDATE confirmations"):
+            return _FakeResult(rowcount=0)
         params = stmt.compile().params
         if "INSERT INTO carts" in sql:
             if self._snapshot is None:
@@ -598,7 +600,7 @@ def test_real_postgresql_cart_concurrency_placeholder():
     url = _get_test_db_url()
     assert url is not None
     _assert_isolated_test_database(url)
-    _run_alembic("0002_phase3_carts", "upgrade", url)
+    _run_alembic("0004_phase4_retention", "upgrade", url)
 
     engine = create_engine(url, pool_pre_ping=True, pool_size=5, connect_args={"prepare_threshold": None})
     try:

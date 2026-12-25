@@ -13,6 +13,7 @@ from app.api.health import router as health_router
 from app.api.routes_cart import router as cart_router
 from app.api.routes_catalog import router as catalog_router
 from app.api.routes_eval import router as eval_router
+from app.api.routes_orders import router as orders_router
 from app.api.routes_profile import router as profile_router
 from app.config import get_settings
 from app.logging import RequestIDMiddleware, configure_logging
@@ -51,6 +52,7 @@ def create_app() -> FastAPI:
     app.include_router(eval_router)
     app.include_router(catalog_router)
     app.include_router(cart_router)
+    app.include_router(orders_router)
 
     @app.get("/mcp", include_in_schema=False)
     def mcp_placeholder() -> JSONResponse:
