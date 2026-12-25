@@ -1,8 +1,19 @@
-"""Phase 1 SQLAlchemy 2.0 ORM models.
+"""SQLAlchemy 2.0 ORM models for Twiggy Genie.
 
-Scope: users, profiles, api_tokens, restaurants, dishes.
-Carts, cart_items, cart_mutations, confirmations, orders, and order_items
-belong to Phase 3 (Commerce Engine) and are intentionally deferred.
+Phase 1 tables: users, profiles, api_tokens, restaurants, dishes.
+Phase 3.1 tables: carts, cart_items, cart_mutations.
+Confirmations, orders, and order_items belong to later steps and are deferred.
+
+Cart version semantics (for Step 3.3 implementation):
+- No persisted ``carts`` row yet: read-only ``GET /api/cart`` returns an empty
+  cart with virtual version ``0`` without creating a row.
+- Persisted ``carts`` row: ``version`` starts at ``1`` (``CHECK (version >= 1)``).
+- First state-changing mutation creates the persisted cart at version ``1``.
+
+Mutation ledger retention:
+- ``cart_mutations`` provides retry-safe idempotency per ``(cart_id, mutation_id)``.
+- Deleting a row ends idempotency protection for that ``mutation_id``.
+- Cleanup/retention pruning (e.g., TTL policy) is deferred; no cleanup worker exists.
 """
 
 from __future__ import annotations
@@ -10,7 +21,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import (
     Boolean,
@@ -24,9 +35,10 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -61,6 +73,9 @@ class User(Base):
     )
     api_tokens: Mapped[list["ApiToken"]] = relationship(
         back_populates="user", passive_deletes=True
+    )
+    cart: Mapped[Optional["Cart"]] = relationship(
+        back_populates="user", uselist=False, passive_deletes=True
     )
 
     __table_args__ = (
@@ -233,4 +248,129 @@ class Dish(Base):
         CheckConstraint("rating BETWEEN 0 AND 5", name="ck_dishes_rating"),
         Index("ix_dishes_filter", "restaurant_id", "veg_type", "jain_friendly", "price_paise"),
         Index("ix_dishes_allergens_gin", "allergens", postgresql_using="gin"),
+    )
+
+
+class Cart(Base):
+    """Persistent single-restaurant cart per user (Phase 3.1 foundation).
+
+    Note: ``restaurant_id`` is ``Text`` to match ``restaurants.id`` (``R001..R120``).
+    An empty persisted cart has ``restaurant_id IS NULL`` and zero ``cart_items``.
+    """
+
+    __tablename__ = "carts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    restaurant_id: Mapped[Optional[str]] = mapped_column(
+        Text,
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+    user: Mapped["User"] = relationship(back_populates="cart")
+    items: Mapped[list["CartItem"]] = relationship(
+        back_populates="cart", passive_deletes=True
+    )
+    mutations: Mapped[list["CartMutation"]] = relationship(
+        back_populates="cart", passive_deletes=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_carts_user_id"),
+        CheckConstraint("version >= 1", name="ck_carts_version_positive"),
+    )
+
+
+class CartItem(Base):
+    """Dish line item inside a cart, keyed strictly by ``dish_id`` (Phase 3.1).
+
+    Note: ``dish_id`` is ``Text`` to match ``dishes.id`` (``D0001..D3000``).
+    ``unit_price_paise_at_add`` is a reference snapshot for drift detection only;
+    live ``dishes.price_paise`` remains authoritative for pricing.
+    """
+
+    __tablename__ = "cart_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cart_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("carts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dish_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("dishes.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_paise_at_add: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+    cart: Mapped["Cart"] = relationship(back_populates="items")
+
+    __table_args__ = (
+        UniqueConstraint("cart_id", "dish_id", name="uq_cart_items_cart_dish"),
+        CheckConstraint("quantity BETWEEN 1 AND 50", name="ck_cart_items_quantity_range"),
+        CheckConstraint("unit_price_paise_at_add > 0", name="ck_cart_items_price_positive"),
+        Index("ix_cart_items_cart_id", "cart_id"),
+    )
+
+
+class CartMutation(Base):
+    """Retry-safe idempotency ledger for cart mutations (Phase 3.1).
+
+    Do not store bearer tokens, credentials, secrets, or unnecessary personal data
+    inside ``response_payload``. Deleting a row removes idempotency protection for
+    that ``mutation_id``.
+    """
+
+    __tablename__ = "cart_mutations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cart_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("carts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    mutation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    resulting_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    cart: Mapped["Cart"] = relationship(back_populates="mutations")
+
+    __table_args__ = (
+        UniqueConstraint("cart_id", "mutation_id", name="uq_cart_mutations_cart_mutation"),
+        CheckConstraint("resulting_version >= 1", name="ck_cart_mutations_version_positive"),
+        Index("ix_cart_mutations_cart_id", "cart_id"),
     )

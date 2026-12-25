@@ -1,0 +1,25 @@
+# Disposable local PostgreSQL 17 instance for Phase 3.5 integration & concurrency tests.
+# Usage (after starting Docker Desktop):
+#   docker compose -f backend/docker-compose.test.yml up -d --wait
+#   $env:TEST_DATABASE_URL="postgresql+psycopg://twiggy_test:twiggy_test_local@127.0.0.1:5439/twiggy_genie_test"
+#   .\backend\.venv\Scripts\python.exe -m pytest -p no:cacheprovider backend/tests/test_phase3_pg_integration.py -v
+#   docker compose -f backend/docker-compose.test.yml down -v
+
+services:
+  postgres-test:
+    image: postgres:17-alpine
+    container_name: twiggy-genie-pg-test
+    environment:
+      POSTGRES_USER: twiggy_test
+      POSTGRES_PASSWORD: twiggy_test_local
+      POSTGRES_DB: twiggy_genie_test
+    ports:
+      # Bind strictly to loopback on a dedicated port to avoid collisions.
+      - "127.0.0.1:5439:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twiggy_test -d twiggy_genie_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
