@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +57,27 @@ class Settings(BaseSettings):
     groq_model: Optional[str] = None
     ai_request_timeout_seconds: int = Field(default=20, ge=1, le=120)
     ai_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+
+    # MCP Streamable HTTP DNS rebinding protection (comma-separated Host values).
+    # Wildcard '*' is rejected so host validation cannot be globally disabled.
+    mcp_allowed_hosts: str = "localhost:*,127.0.0.1:*,[::1]:*"
+
+    @field_validator("mcp_allowed_hosts")
+    @classmethod
+    def _validate_mcp_allowed_hosts(cls, value: str) -> str:
+        entries = [h.strip() for h in value.split(",") if h.strip()]
+        if not entries:
+            raise ValueError("MCP_ALLOWED_HOSTS must contain at least one allowed host entry.")
+        for host in entries:
+            if host == "*":
+                raise ValueError("MCP_ALLOWED_HOSTS must not contain bare wildcard '*'.")
+            if any(ch.isspace() for ch in host) or "://" in host or "/" in host:
+                raise ValueError(f"Malformed MCP_ALLOWED_HOSTS entry: {host!r}")
+        return ",".join(entries)
+
+    @property
+    def mcp_allowed_hosts_list(self) -> list[str]:
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
     @property
     def cors_origins_list(self) -> list[str]:

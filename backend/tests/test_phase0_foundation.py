@@ -139,11 +139,13 @@ def test_health_ready_ttl_cache_prevents_connection_amplification(
     assert calls == 2
 
 
-def test_mcp_placeholder_returns_501() -> None:
+def test_mcp_endpoint_requires_auth_after_phase5() -> None:
+    """Phase 5 replaced the 501 placeholder with the authenticated /mcp endpoint."""
     client = _client_with_settings(Settings(database_url=None))
     resp = client.get("/mcp")
-    assert resp.status_code == 501
-    assert resp.json()["status"] == "not_implemented"
+    assert resp.status_code == 401
+    assert resp.headers.get("www-authenticate") == "Bearer"
+    assert resp.json()["code"] == "UNAUTHENTICATED"
 
 
 def test_logging_redacts_secrets_headers_special_dsns_and_bare_keys() -> None:
