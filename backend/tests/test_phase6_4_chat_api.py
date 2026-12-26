@@ -21,7 +21,7 @@ from app.ai.provider import (
     ToolCallCompleteEvent,
 )
 from app.api.routes_chat import get_genie_provider, get_session_factory_dep
-from app.auth.dependencies import AuthenticatedUser, get_current_user
+from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_short_lived
 from app.config import Settings, get_settings
 from app.db.conversation_primitives import acquire_turn_lease
 from app.db.models import Conversation, Dish, Profile, Restaurant, User
@@ -92,6 +92,7 @@ def test_chat_routes_require_auth_and_validate_bounds():
     # Authenticated input validation bounds (4000 / 128 / extra="forbid")
     uid = uuid.uuid4()
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(uid, "supabase_jwt")
+    app.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(uid, "supabase_jwt")
     assert (
         client.post(
             f"/api/conversations/{cid}/messages",
@@ -247,6 +248,7 @@ def test_pg64_full_sse_flow_replay_conflict_busy_and_isolation(pg64_env):
     )
     app.dependency_overrides[get_genie_provider] = lambda: scripted
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(u1, "supabase_jwt")
+    app.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(u1, "supabase_jwt")
 
     with TestClient(app) as client:
         # Create & list conversation
@@ -258,6 +260,7 @@ def test_pg64_full_sse_flow_replay_conflict_busy_and_isolation(pg64_env):
 
         # Cross-user access denied (404)
         app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(u2, "supabase_jwt")
+        app.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(u2, "supabase_jwt")
         assert client.get(f"/api/conversations/{cid}").status_code == 404
         assert client.delete(f"/api/conversations/{cid}").status_code == 404
         assert (
@@ -270,6 +273,7 @@ def test_pg64_full_sse_flow_replay_conflict_busy_and_isolation(pg64_env):
 
         # Back to owner: full SSE turn
         app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(u1, "supabase_jwt")
+        app.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(u1, "supabase_jwt")
         res = client.post(
             f"/api/conversations/{cid}/messages",
             json={"content": "Add 1 Paneer Roll and preview", "client_turn_id": "turn-a"},
@@ -363,6 +367,7 @@ def test_pg64_partial_stream_interruption_and_disconnect_lease_release(pg64_env)
     fallback = _ScriptedProvider([[AssistantDeltaEvent("groq", "Should not run")]])
     app.dependency_overrides[get_genie_provider] = lambda: FallbackAIProvider(flaky, fallback)
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(u1, "supabase_jwt")
+    app.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(u1, "supabase_jwt")
 
     with TestClient(app) as client:
         cid = client.post("/api/conversations", json={}).json()["id"]
@@ -734,6 +739,7 @@ def test_pg64_stale_disconnect_fencing_and_replay_history_contract(pg64_env):
     app2.dependency_overrides[get_settings] = lambda: settings
     app2.dependency_overrides[get_session_factory_dep] = lambda: factory
     app2.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(u1, "supabase_jwt")
+    app2.dependency_overrides[get_current_user_short_lived] = lambda: AuthenticatedUser(u1, "supabase_jwt")
     app2.dependency_overrides[get_genie_provider] = lambda: scripted
 
     with TestClient(app2) as client:

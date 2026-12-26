@@ -14,5 +14,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
+    // Sequential single-worker execution prevents Windows jsdom fork-pool startup timeouts.
+    fileParallelism: false,
+    maxWorkers: 1,
   },
 });

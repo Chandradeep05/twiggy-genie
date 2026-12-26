@@ -82,3 +82,80 @@ def test_identical_primary_and_fallback_providers_rejected():
     ok = Settings(ai_primary_provider="gemini", ai_fallback_provider="groq")
     assert ok.ai_primary_provider == "gemini"
     assert ok.ai_fallback_provider == "groq"
+
+
+def test_default_cors_origins_support_localhost_and_127_0_0_1(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    dev_settings = Settings(_env_file=None)
+    assert dev_settings.cors_origins_list == [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+    dev_app = create_app(settings_override=dev_settings)
+    with TestClient(dev_app) as client:
+        for origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+            resp = client.options(
+                "/api/cart",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "Authorization",
+                },
+            )
+            assert resp.status_code == 200
+            assert resp.headers.get("access-control-allow-origin") == origin
+
+        blocked = client.options(
+            "/api/cart",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization",
+            },
+        )
+        assert blocked.headers.get("access-control-allow-origin") is None
+
+
+def test_production_cors_origins_do_not_include_dev_localhost():
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        cors_origins="https://twiggy-genie.vercel.app",
+    )
+    assert prod_settings.cors_origins_list == ["https://twiggy-genie.vercel.app"]
+
+    prod_app = create_app(settings_override=prod_settings)
+    with TestClient(prod_app) as client:
+        ok_resp = client.options(
+            "/api/cart",
+            headers={
+                "Origin": "https://twiggy-genie.vercel.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization",
+            },
+        )
+        assert ok_resp.status_code == 200
+        assert (
+            ok_resp.headers.get("access-control-allow-origin")
+            == "https://twiggy-genie.vercel.app"
+        )
+
+        for dev_origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+            denied = client.options(
+                "/api/cart",
+                headers={
+                    "Origin": dev_origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "Authorization",
+                },
+            )
+            assert denied.headers.get("access-control-allow-origin") is None

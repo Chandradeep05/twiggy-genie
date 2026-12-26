@@ -7,16 +7,16 @@
   --color-surface-muted: #f3efe8;
   --color-border: #e6dfd3;
 
-  /* Brand & Accent */
-  --color-brand: #d94e1f;
-  --color-brand-hover: #bf4117;
+  /* Brand & Accent (tuned for >= 4.5:1 WCAG AA contrast on white text) */
+  --color-brand: #c84317;
+  --color-brand-hover: #ad3812;
   --color-brand-soft: #fdece6;
   --color-ink-accent: #1e242b;
 
   /* Text Hierarchy */
   --color-ink: #18181b;
   --color-ink-secondary: #52525b;
-  --color-ink-muted: #71717a;
+  --color-ink-muted: #63636b;
 
   /* Semantic & Dietary */
   --color-veg: #15803d;
@@ -25,7 +25,7 @@
   --color-egg: #a16207;
   --color-warning: #b45309;
   --color-warning-soft: #fef3c7;
-  --color-danger: #dc2626;
+  --color-danger: #b91c1c;
   --color-danger-soft: #fee2e2;
   --color-success: #15803d;
   --color-success-soft: #dcfce7;

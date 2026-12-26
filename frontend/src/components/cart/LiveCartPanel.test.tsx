@@ -149,9 +149,32 @@ describe("LiveCartPanel & CartDrawer", () => {
   it("opens mobile cart drawer from summary bar and closes on Escape", () => {
     cartState = { ...cartState, cart: POPULATED_CART };
     const onOpenChange = vi.fn();
-    render(<CartDrawer open={true} onOpenChange={onOpenChange} />);
-    expect(screen.getByRole("dialog", { name: "Your Cart" })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
+    const { rerender } = render(<CartDrawer open={false} onOpenChange={onOpenChange} />);
+    const trigger = screen.getByRole("button", { name: "Open cart drawer" });
+    trigger.focus();
+
+    rerender(<CartDrawer open={true} onOpenChange={onOpenChange} />);
+    const dialog = screen.getByRole("dialog", { name: "Your Cart" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    // Focus restores to trigger when closed
+    rerender(<CartDrawer open={false} onOpenChange={onOpenChange} />);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("scopes aria-live strictly to cart totals dl and uses >= 36px stepper touch targets", () => {
+    cartState = { ...cartState, cart: POPULATED_CART };
+    render(<LiveCartPanel />);
+    const dec = screen.getByRole("button", { name: "Decrease quantity of Paneer Tikka" });
+    const inc = screen.getByRole("button", { name: "Increase quantity of Paneer Tikka" });
+    expect(dec.className).toContain("h-9 w-9");
+    expect(inc.className).toContain("h-9 w-9");
+    const reviewBtn = screen.getByRole("button", { name: "Review & Confirm Order" });
+    expect(reviewBtn.closest("[aria-live]")).toBeNull();
+    expect(screen.getByText("Total").closest("[aria-live='polite']")).not.toBeNull();
   });
 });

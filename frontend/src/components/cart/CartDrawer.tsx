@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useRef } from "react";
 import { ChevronUp, ShoppingBag, X } from "lucide-react";
 import { useCart } from "@/contexts/CartContext";
 import { formatPaise } from "@/lib/format";
+import { useDialogFocusTrap } from "@/lib/useDialogFocusTrap";
 import { LiveCartPanel } from "./LiveCartPanel";
 
 export interface CartDrawerProps {
@@ -15,15 +16,9 @@ export function CartDrawer({ open, onOpenChange }: CartDrawerProps) {
   const { state } = useCart();
   const { cart } = state;
   const itemCount = cart ? cart.items.reduce((sum, item) => sum + item.quantity, 0) : 0;
+  const drawerRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onOpenChange(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onOpenChange]);
+  useDialogFocusTrap(open, drawerRef, () => onOpenChange(false));
 
   return (
     <>
@@ -64,7 +59,11 @@ export function CartDrawer({ open, onOpenChange }: CartDrawerProps) {
             onClick={() => onOpenChange(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 flex max-h-[82dvh] flex-col overflow-hidden rounded-t-2xl border-t border-border bg-surface shadow-xl">
+          <div
+            ref={drawerRef}
+            tabIndex={-1}
+            className="relative z-10 flex max-h-[82dvh] flex-col overflow-hidden rounded-t-2xl border-t border-border bg-surface shadow-xl focus:outline-none"
+          >
             <div className="flex items-center justify-end border-b border-border px-3 py-1.5">
               <button
                 type="button"

@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any, Literal
 
 import anyio
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.ai.provider import (
@@ -211,9 +212,13 @@ class GenieOrchestrator:
         turn_id: uuid.UUID,
         tool_call_index: int,
         tool_call: CanonicalToolCall,
+        client_turn_id: str | None = None,
     ):
         db: Session = self._session_factory_provider()()
         try:
+            if db.bind is not None and db.bind.dialect.name == "postgresql":
+                db.execute(text("SET LOCAL statement_timeout = '10000'"))
+                db.execute(text("SET LOCAL lock_timeout = '5000'"))
             return execute_genie_tool(
                 db,
                 user_id=user_id,
@@ -223,6 +228,7 @@ class GenieOrchestrator:
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
                 arguments=tool_call.arguments,
+                client_turn_id=client_turn_id,
             )
         finally:
             db.close()
@@ -481,6 +487,7 @@ class GenieOrchestrator:
                                     turn_id=turn_id,
                                     tool_call_index=call_index,
                                     tool_call=scoped_tc,
+                                    client_turn_id=client_turn_id,
                                 )
                             )
                     except TimeoutError:

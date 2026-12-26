@@ -49,6 +49,11 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def get_session_factory_dep() -> sessionmaker[Session]:
+    """FastAPI dependency returning the SQLAlchemy session factory (overridable in tests)."""
+    return get_session_factory()
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding a scoped database session."""
     session = get_session_factory()()

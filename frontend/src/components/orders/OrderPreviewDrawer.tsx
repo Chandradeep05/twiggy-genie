@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useRef } from "react";
 import Link from "next/link";
 import { AlertTriangle, Clock, MapPin, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useOrderPreview } from "@/contexts/OrderPreviewContext";
 import { MAX_CUSTOMER_INSTRUCTIONS_LENGTH } from "@/lib/api/order-types";
 import { formatPaise } from "@/lib/format";
+import { useDialogFocusTrap } from "@/lib/useDialogFocusTrap";
 import { BannerAlert, Button, Textarea } from "@/components/ui/primitives";
 
 export function OrderPreviewDrawer() {
@@ -31,16 +32,8 @@ export function OrderPreviewDrawer() {
     error,
   } = state;
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && status !== "confirming") {
-        closePreview();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, status, closePreview]);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(isOpen, drawerRef, closePreview, status !== "confirming");
 
   if (!isOpen) return null;
 
@@ -73,7 +66,11 @@ export function OrderPreviewDrawer() {
         aria-hidden="true"
       />
 
-      <div className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-surface shadow-xl">
+      <div
+        ref={drawerRef}
+        tabIndex={-1}
+        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-surface shadow-xl focus:outline-none"
+      >
         <header className="flex h-14 shrink-0 items-center justify-between border-b border-border px-5">
           <div>
             <h2 className="font-display text-base font-bold text-ink">Review & Confirm Order</h2>

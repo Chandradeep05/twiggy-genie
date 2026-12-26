@@ -72,6 +72,7 @@ _DSN_CREDENTIAL_PATTERN = re.compile(
 # Bare provider API key formats (no preceding key name required).
 _BARE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
+    re.compile(r"\bAQ\.[0-9A-Za-z\-_]{20,}(?![0-9A-Za-z\-_])"),
     re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bsb_(?:secret|publishable)_[A-Za-z0-9\-_]{10,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),

@@ -18,10 +18,15 @@ import {
 import { useAuth } from "@/contexts/AuthContext";
 import { useCart } from "@/contexts/CartContext";
 import { useOrderPreview } from "@/contexts/OrderPreviewContext";
-import type { ConversationResponse, DisplayTurn } from "@/lib/api/chat-types";
+import {
+  getToolDisplayLabel,
+  type ConversationResponse,
+  type DisplayTurn,
+} from "@/lib/api/chat-types";
 import { ApiError } from "@/lib/api/errors";
 import { consumeSseStream } from "@/lib/api/sse";
 import { applySseEventToTurn, buildTurnsFromMessages, generateClientTurnId } from "@/lib/api/turns";
+import { useDialogFocusTrap } from "@/lib/useDialogFocusTrap";
 import { BannerAlert, Button } from "@/components/ui/primitives";
 import { CartDrawer } from "@/components/cart/CartDrawer";
 import { LiveCartPanel } from "@/components/cart/LiveCartPanel";
@@ -72,6 +77,7 @@ export function ConversationWorkspace({
 
   const [draft, setDraft] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const [pendingRetry, setPendingRetry] = useState<{
     conversationId: string;
     content: string;
@@ -85,6 +91,9 @@ export function ConversationWorkspace({
   const currentUserIdRef = useRef<string | null>(user?.id ?? null);
   const prevUserIdRef = useRef<string | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLElement | null>(null);
+
+  useDialogFocusTrap(mobileMenuOpen, mobileDrawerRef, () => setMobileMenuOpen(false));
 
   currentUserIdRef.current = user?.id ?? null;
 
@@ -101,6 +110,7 @@ export function ConversationWorkspace({
       setTurns([]);
       setDraft("");
       setIsStreaming(false);
+      setStatusAnnouncement("");
       setPendingRetry(null);
       setConversationError(null);
       setListError(null);
@@ -236,6 +246,7 @@ export function ConversationWorkspace({
     if (!requestUserId) return;
 
     setConversationError(null);
+    setStatusAnnouncement("Genie is thinking.");
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -254,7 +265,11 @@ export function ConversationWorkspace({
         targetConversationId = created.id;
         setActiveConversation(created);
         setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
-        router.replace(`/c/${created.id}`);
+        // Update the URL without triggering a Next.js App Router remount, which would
+        // abort the active Turn 1 SSE stream mid-flight and race the backend lease.
+        if (typeof window !== "undefined") {
+          window.history.replaceState(null, "", `/c/${created.id}`);
+        }
       }
     } catch (err) {
       if (abortRef.current === controller) abortRef.current = null;
@@ -334,13 +349,28 @@ export function ConversationWorkspace({
         signal: controller.signal,
         onEvent: (ev) => {
           if (currentUserIdRef.current !== requestUserId) return;
-          if (ev.event === "cart_updated") {
+          if (ev.event === "tool_call_started") {
+            setStatusAnnouncement(
+              `Running step: ${getToolDisplayLabel(ev.data.tool_name, "running")}.`
+            );
+          } else if (ev.event === "tool_call_failed") {
+            setStatusAnnouncement(
+              `Step failed: ${getToolDisplayLabel(ev.data.tool_name, "failed")}.`
+            );
+          } else if (ev.event === "cart_updated") {
+            setStatusAnnouncement("Cart updated.");
             handleSseCartUpdated();
+          } else if (ev.event === "order_preview_ready") {
+            setStatusAnnouncement("Order preview ready for review.");
           }
-          if (ev.event === "message_completed") sawTerminal = true;
+          if (ev.event === "message_completed") {
+            sawTerminal = true;
+            setStatusAnnouncement("Genie response completed.");
+          }
           if (ev.event === "error") {
             sawTerminal = true;
             hadError = true;
+            setStatusAnnouncement("");
             if (ev.data.retryable) {
               setPendingRetry({
                 conversationId: targetConversationId!,
@@ -360,6 +390,7 @@ export function ConversationWorkspace({
 
       if (!sawTerminal && !controller.signal.aborted) {
         hadError = true;
+        setStatusAnnouncement("");
         updateActiveTurn((t) => ({
           ...t,
           state: "interrupted",
@@ -380,6 +411,7 @@ export function ConversationWorkspace({
     } catch (err) {
       if (currentUserIdRef.current !== requestUserId) return;
       if (err instanceof ApiError && err.code === "REQUEST_ABORTED") {
+        setStatusAnnouncement("");
         updateActiveTurn((t) => ({
           ...t,
           state: "interrupted",
@@ -393,10 +425,12 @@ export function ConversationWorkspace({
           clientTurnId: options.clientTurnId,
         });
       } else if (err instanceof ApiError && err.code === "CONVERSATION_BUSY") {
+        setStatusAnnouncement("");
         setDraft(trimmed);
         setTurns((prev) => prev.filter((t) => t.clientTurnId !== options.clientTurnId));
         setConversationError("Genie is still finishing the previous turn. Please wait a moment and try again.");
       } else if (err instanceof ApiError && err.code === "IDEMPOTENCY_CONFLICT") {
+        setStatusAnnouncement("");
         setDraft(trimmed);
         setTurns((prev) => prev.filter((t) => t.clientTurnId !== options.clientTurnId));
         setConversationError(
@@ -405,6 +439,7 @@ export function ConversationWorkspace({
         setPendingRetry(null);
       } else {
         // Preserve draft and client_turn_id for safe retry.
+        setStatusAnnouncement("");
         setDraft(trimmed);
         updateActiveTurn((t) => ({
           ...t,
@@ -529,7 +564,7 @@ export function ConversationWorkspace({
                           aria-label={`Confirm delete ${conv.title || "conversation"}`}
                           disabled={isDeletingId === conv.id}
                           onClick={() => void handleDeleteConversation(conv.id)}
-                          className="rounded bg-danger px-1.5 py-0.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                          className="min-h-7 rounded bg-danger px-2 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
                         >
                           Delete
                         </button>
@@ -537,7 +572,7 @@ export function ConversationWorkspace({
                           type="button"
                           aria-label="Cancel delete"
                           onClick={() => setDeleteConfirmId(null)}
-                          className="rounded px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-surface"
+                          className="min-h-7 rounded px-2 py-1 text-[11px] text-ink-secondary hover:bg-surface"
                         >
                           Cancel
                         </button>
@@ -547,7 +582,7 @@ export function ConversationWorkspace({
                         type="button"
                         aria-label={`Delete ${conv.title || "conversation"}`}
                         onClick={() => setDeleteConfirmId(conv.id)}
-                        className="rounded p-1 text-ink-muted opacity-0 transition-opacity hover:bg-surface hover:text-danger focus:opacity-100 group-hover:opacity-100"
+                        className="flex min-h-7 min-w-7 items-center justify-center rounded p-1.5 text-ink-muted opacity-100 transition-opacity hover:bg-surface hover:text-danger focus:opacity-100 lg:opacity-0 lg:group-hover:opacity-100"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -597,13 +632,22 @@ export function ConversationWorkspace({
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Conversations navigation"
+          className="fixed inset-0 z-40 flex lg:hidden"
+        >
           <div
             className="fixed inset-0 bg-ink/40"
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-50 w-[280px] max-w-[85vw] border-r border-border shadow-lg">
+          <aside
+            ref={mobileDrawerRef}
+            tabIndex={-1}
+            className="relative z-50 w-[280px] max-w-[85vw] border-r border-border shadow-lg focus:outline-none"
+          >
             {sidebarContent}
           </aside>
         </div>
@@ -635,10 +679,11 @@ export function ConversationWorkspace({
           </div>
         </header>
 
-        <main
-          aria-live="polite"
-          className="flex-1 overflow-y-auto px-4 py-6 sm:px-6"
-        >
+        <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+          {statusAnnouncement}
+        </div>
+
+        <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
           <div className="mx-auto max-w-3xl space-y-6">
             {conversationError && (
               <BannerAlert tone="error" title="Conversation error">

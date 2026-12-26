@@ -391,4 +391,47 @@ describe("OrderPreviewDrawer & OrderPreviewContext", () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("traps focus inside OrderPreviewDrawer, blocks Escape while confirming, and restores focus on close", async () => {
+    let resolveConfirm!: (value: OrderResponse) => void;
+    previewOrderMock.mockResolvedValue(makePreview());
+    confirmOrderMock.mockImplementationOnce(
+      () =>
+        new Promise<OrderResponse>((resolve) => {
+          resolveConfirm = resolve;
+        })
+    );
+
+    render(
+      <OrderPreviewProvider>
+        <Harness />
+      </OrderPreviewProvider>
+    );
+
+    const openBtn = screen.getByRole("button", { name: "Open Preview" });
+    openBtn.focus();
+    fireEvent.click(openBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "Order Preview & Confirmation" });
+    expect(await screen.findByText("Spice Route")).toBeInTheDocument();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Close via Escape restores focus to open trigger
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(openBtn);
+
+    // Reopen and verify Escape is blocked while confirming
+    fireEvent.click(openBtn);
+    expect(await screen.findByText("Spice Route")).toBeInTheDocument();
+    const confirmBtn = screen.getByRole("button", { name: "Confirm & Place Order" });
+    await waitFor(() => expect(confirmBtn).not.toBeDisabled());
+    fireEvent.click(confirmBtn);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveConfirm(makeOrder());
+    });
+  });
 });

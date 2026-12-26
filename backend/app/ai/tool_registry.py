@@ -149,7 +149,8 @@ GENIE_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
         name="preview_order",
         description=(
             "Create a 5-minute itemized order preview. Does NOT place the order; "
-            "the user must confirm via the UI button."
+            "if required_acknowledgements is non-empty, instruct the user to complete "
+            "acknowledgements and confirm via the Review & Confirm Order UI."
         ),
         parameters=_schema_for(_EmptyArgs),
     ),
@@ -168,12 +169,12 @@ GENIE_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
 
 def deterministic_mutation_id(
     conversation_id: uuid.UUID,
-    turn_id: uuid.UUID,
+    turn_key: uuid.UUID | str,
     tool_call_index: int,
 ) -> str:
     """Derive a retry-safe, <=128-char mutation_id unique per tool call within a turn."""
     digest = hashlib.sha256(
-        f"{conversation_id}:{turn_id}:{tool_call_index}".encode()
+        f"{conversation_id}:{turn_key}:{tool_call_index}".encode()
     ).hexdigest()[:32]
     return f"genie-{digest}-{tool_call_index}"
 
@@ -246,6 +247,7 @@ def execute_genie_tool(
     tool_call_id: str,
     tool_name: str,
     arguments: dict[str, Any],
+    client_turn_id: str | None = None,
 ) -> ToolExecutionResult:
     """Validate and execute one allowlisted Genie tool directly against domain services."""
     if tool_name not in _ALLOWED_TOOL_SET:
@@ -341,11 +343,16 @@ def execute_genie_tool(
 
         if tool_name == "add_to_cart":
             args = _AddToCartArgs.model_validate(arguments)
+            turn_key = (
+                client_turn_id.strip()
+                if client_turn_id is not None and client_turn_id.strip()
+                else str(turn_id)
+            )
             mut_req = CartMutationRequest(
                 dish_id=args.dish_id,
                 quantity=args.quantity,
                 mode=args.mode,
-                mutation_id=deterministic_mutation_id(conversation_id, turn_id, tool_call_index),
+                mutation_id=deterministic_mutation_id(conversation_id, turn_key, tool_call_index),
                 expected_version=args.expected_version,
             )
             res = mutate_cart(db, user_id, mut_req)

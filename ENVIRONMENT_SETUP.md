@@ -117,7 +117,7 @@ Registry peer checks (`npm view`) confirmed: `next@15.1.3` accepts `react@^19.0.
 ### 4.1 Strict File Separation
 - **Root `.env.example`:** Variable names, safe placeholders, and comments only (committed to Git).
 - **`backend/.env` (gitignored):** `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `TEST_DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET`/`SUPABASE_JWKS_URL`, `TOKEN_PEPPER`, `GEMINI_API_KEY`, `GROQ_API_KEY`, backend runtime settings.
-- **`frontend/.env.local` (gitignored):** `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`. **No secret may ever use a `NEXT_PUBLIC_` prefix.**
+- **`frontend/.env.local` (gitignored):** `NEXT_PUBLIC_API_BASE_URL` (primary; `NEXT_PUBLIC_API_URL` supported as a backward-compatible alias when primary is unset), `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`. **No secret may ever use a `NEXT_PUBLIC_` prefix.** Local development backend `CORS_ORIGINS` defaults to `http://localhost:3000,http://127.0.0.1:3000`.
 
 ### 4.2 Supabase Connection Modes & Verification Requirement (`OPS-01`)
 Copy exact connection strings from **Supabase Dashboard → Connect** (never invent pooler hostnames or ports):

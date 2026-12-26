@@ -92,6 +92,7 @@ function sseResponse(raw: string): Response {
 describe("ConversationWorkspace", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.history.replaceState(null, "", "/");
     currentUser = { id: "u1", email: "u1@example.com" };
     listConversationsMock.mockResolvedValue({
       items: [],
@@ -144,6 +145,8 @@ describe("ConversationWorkspace", () => {
     fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
     expect(await screen.findByText("Here are your options.")).toBeInTheDocument();
     expect(screen.getByText("1 step completed")).toBeInTheDocument();
+    expect(replaceMock).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/c/conv-1");
 
     fireEvent.click(screen.getByRole("button", { name: /1 step completed/i }));
     expect(screen.getByText("Searched restaurants")).toBeInTheDocument();
@@ -427,5 +430,56 @@ describe("ConversationWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review & Confirm Order" }));
     expect(openPreviewMock).toHaveBeenCalledTimes(1);
     expect(confirmOrderSpy).not.toHaveBeenCalled();
+  });
+
+  it("removes aria-live from main and announces discrete turn status without streaming chatter (HF-04)", async () => {
+    getConversationMock.mockResolvedValue({
+      conversation: {
+        id: "conv-a11y",
+        title: "A11y",
+        active_turn_id: null,
+        created_at: "2026-12-26T00:00:00Z",
+        updated_at: "2026-12-26T00:00:00Z",
+      },
+      messages: [],
+      cart: { version: 0, items: [] },
+    });
+    openConversationStreamMock.mockResolvedValue(
+      sseResponse(
+        'id: t1:1\nevent: message_started\ndata: {"conversation_id":"conv-a11y","turn_id":"t1","user_message_id":"u1","seq":1}\n\n' +
+          'id: t1:2\nevent: assistant_delta\ndata: {"turn_id":"t1","delta":"Chunk 1 "}\n\n' +
+          'id: t1:3\nevent: assistant_delta\ndata: {"turn_id":"t1","delta":"Chunk 2"}\n\n' +
+          'id: t1:4\nevent: message_completed\ndata: {"turn_id":"t1","assistant_message_id":"a1","provider":"gemini","model":"m","state":"completed"}\n\n'
+      )
+    );
+
+    render(<ConversationWorkspace initialConversationId="conv-a11y" />);
+    const main = await screen.findByRole("main");
+    expect(main).not.toHaveAttribute("aria-live");
+
+    const textarea = await screen.findByLabelText("Message Twiggy Genie");
+    fireEvent.change(textarea, { target: { value: "Hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(await screen.findByText("Chunk 1 Chunk 2")).toBeInTheDocument();
+    const announcer = screen.getByRole("status");
+    expect(announcer).toHaveAttribute("aria-live", "polite");
+    expect(announcer.textContent).toBe("Genie response completed.");
+    expect(announcer.textContent).not.toContain("Chunk 1");
+  });
+
+  it("applies dialog semantics, focus trap, and Escape focus restoration on mobile nav drawer (HF-03)", async () => {
+    render(<ConversationWorkspace />);
+    const openMenu = await screen.findByRole("button", { name: "Open conversations menu" });
+    openMenu.focus();
+    fireEvent.click(openMenu);
+
+    const dialog = screen.getByRole("dialog", { name: "Conversations navigation" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Conversations navigation" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(openMenu);
   });
 });

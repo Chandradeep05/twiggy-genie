@@ -47,9 +47,23 @@ export interface RequestOptions {
   validate?: (data: unknown) => boolean;
 }
 
+/**
+ * Resolve the backend API base URL.
+ *
+ * Precedence:
+ *   1. NEXT_PUBLIC_API_BASE_URL (primary)
+ *   2. NEXT_PUBLIC_API_URL (backward-compatible alias)
+ *   3. Safe localhost fallback: http://127.0.0.1:8000
+ */
 export function getApiBaseUrl(): string {
-  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-  const base = configured && configured.length > 0 ? configured : "http://127.0.0.1:8000";
+  const primary = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  const alias = process.env.NEXT_PUBLIC_API_URL?.trim();
+  const base =
+    primary && primary.length > 0
+      ? primary
+      : alias && alias.length > 0
+        ? alias
+        : "http://127.0.0.1:8000";
   return base.replace(/\/+$/, "");
 }
 

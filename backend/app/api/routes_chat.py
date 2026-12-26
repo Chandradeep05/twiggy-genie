@@ -20,11 +20,11 @@ from sqlalchemy.orm import Session
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.groq_provider import GroqProvider
 from app.ai.provider import AIProvider, FallbackAIProvider
-from app.auth.dependencies import AuthenticatedUser, get_current_user
+from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_short_lived
 from app.config import Settings, get_settings
 from app.db.conversation_primitives import hash_turn_content
 from app.db.models import Conversation, ConversationMessage
-from app.db.session import get_db, get_session_factory
+from app.db.session import get_db, get_session_factory_dep
 from app.schemas.catalog import PaginationMeta
 from app.schemas.chat import (
     ChatMessageRequest,
@@ -75,11 +75,6 @@ def get_genie_provider(settings: Settings = Depends(get_settings)) -> AIProvider
         else None
     )
     return FallbackAIProvider(primary, fallback)
-
-
-def get_session_factory_dep() -> Any:
-    """Dependency returning the SQLAlchemy session factory (overridable in tests)."""
-    return get_session_factory()
 
 
 def _to_conv_response(conv: Conversation) -> ConversationResponse:
@@ -271,7 +266,7 @@ async def post_conversation_message(
     conversation_id: uuid.UUID,
     payload: ChatMessageRequest,
     request: Request,
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser = Depends(get_current_user_short_lived),
     settings: Settings = Depends(get_settings),
     provider: AIProvider = Depends(get_genie_provider),
     session_factory: Any = Depends(get_session_factory_dep),

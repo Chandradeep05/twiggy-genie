@@ -83,7 +83,7 @@ export function CartItemRow({
             disabled={controlsDisabled}
             aria-label={`Decrease quantity of ${item.name}`}
             onClick={() => onChangeQuantity(item.dish_id, Math.max(0, item.quantity - 1))}
-            className="flex h-7 w-7 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-9 w-9 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Minus className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -98,7 +98,7 @@ export function CartItemRow({
             disabled={controlsDisabled || item.quantity >= MAX_CART_ITEM_QUANTITY}
             aria-label={`Increase quantity of ${item.name}`}
             onClick={() => onChangeQuantity(item.dish_id, item.quantity + 1)}
-            className="flex h-7 w-7 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-9 w-9 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -109,7 +109,7 @@ export function CartItemRow({
           disabled={controlsDisabled}
           aria-label={`Remove ${item.name}`}
           onClick={() => onRemove(item.dish_id)}
-          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex min-h-9 items-center gap-1 rounded px-2.5 text-xs text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Trash2 className="h-3 w-3" aria-hidden="true" />
           Remove

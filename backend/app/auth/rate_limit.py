@@ -37,10 +37,11 @@ def extract_client_ip(request: Request, *, trusted_proxy_hops: int = 0) -> str:
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe sliding-window per-key rate limiter."""
+    """Thread-safe sliding-window per-key rate limiter with bounded stale-key eviction."""
 
-    def __init__(self, window_seconds: float = 60.0) -> None:
+    def __init__(self, window_seconds: float = 60.0, max_keys: int = 1024) -> None:
         self._window = window_seconds
+        self._max_keys = max(1, max_keys)
         self._lock = threading.Lock()
         self._hits: dict[str, deque[float]] = {}
 
@@ -48,6 +49,19 @@ class SlidingWindowRateLimiter:
         ts = now if now is not None else time.monotonic()
         cutoff = ts - self._window
         with self._lock:
+            if key not in self._hits and len(self._hits) >= self._max_keys:
+                stale_keys = [
+                    existing_key
+                    for existing_key, existing_bucket in self._hits.items()
+                    if not existing_bucket or existing_bucket[-1] <= cutoff
+                ]
+                for stale_key in stale_keys:
+                    del self._hits[stale_key]
+                # Fail closed for unseen keys if every slot is occupied by an active bucket
+                # so memory remains strictly bounded without evicting active rate limits.
+                if len(self._hits) >= self._max_keys:
+                    return False
+
             bucket = self._hits.setdefault(key, deque())
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()

@@ -164,11 +164,8 @@ export function LiveCartPanel({ onReviewOrder }: { onReviewOrder?: () => void } 
       </div>
 
       {hasItems && (
-        <div
-          aria-live="polite"
-          className="shrink-0 space-y-3 border-t border-border bg-surface px-4 py-4"
-        >
-          <dl className="space-y-1.5 text-xs">
+        <div className="shrink-0 space-y-3 border-t border-border bg-surface px-4 py-4">
+          <dl aria-live="polite" aria-atomic="true" className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-ink-secondary">
               <dt>Item subtotal</dt>
               <dd className="tabular-nums">{formatPaise(cart.subtotal_paise)}</dd>

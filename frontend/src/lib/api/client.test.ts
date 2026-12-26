@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { ApiClient } from "./client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiClient, getApiBaseUrl } from "./client";
 import { ApiError, isProfileNotFoundError } from "./errors";
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -185,5 +185,50 @@ describe("ApiClient", () => {
       code: "REQUEST_ABORTED",
       isNetworkError: true,
     });
+  });
+});
+
+describe("getApiBaseUrl", () => {
+  const originalPrimary = process.env.NEXT_PUBLIC_API_BASE_URL;
+  const originalAlias = process.env.NEXT_PUBLIC_API_URL;
+
+  afterEach(() => {
+    if (originalPrimary === undefined) {
+      delete process.env.NEXT_PUBLIC_API_BASE_URL;
+    } else {
+      process.env.NEXT_PUBLIC_API_BASE_URL = originalPrimary;
+    }
+    if (originalAlias === undefined) {
+      delete process.env.NEXT_PUBLIC_API_URL;
+    } else {
+      process.env.NEXT_PUBLIC_API_URL = originalAlias;
+    }
+  });
+
+  it("uses NEXT_PUBLIC_API_BASE_URL when set and strips trailing slashes", () => {
+    process.env.NEXT_PUBLIC_API_BASE_URL = "https://primary.example.com///";
+    delete process.env.NEXT_PUBLIC_API_URL;
+    expect(getApiBaseUrl()).toBe("https://primary.example.com");
+  });
+
+  it("falls back to NEXT_PUBLIC_API_URL alias when primary is unset or blank", () => {
+    delete process.env.NEXT_PUBLIC_API_BASE_URL;
+    process.env.NEXT_PUBLIC_API_URL = "https://alias.example.com/";
+    expect(getApiBaseUrl()).toBe("https://alias.example.com");
+
+    process.env.NEXT_PUBLIC_API_BASE_URL = "   ";
+    expect(getApiBaseUrl()).toBe("https://alias.example.com");
+  });
+
+  it("prefers NEXT_PUBLIC_API_BASE_URL when both variables are set", () => {
+    process.env.NEXT_PUBLIC_API_BASE_URL = "https://primary.example.com";
+    process.env.NEXT_PUBLIC_API_URL = "https://alias.example.com";
+    expect(getApiBaseUrl()).toBe("https://primary.example.com");
+  });
+
+  it("falls back to safe localhost URL when neither variable is set", () => {
+    delete process.env.NEXT_PUBLIC_API_BASE_URL;
+    delete process.env.NEXT_PUBLIC_API_URL;
+    expect(getApiBaseUrl()).toBe("http://127.0.0.1:8000");
   });
 });
