@@ -1,0 +1,583 @@
+"""Backend AI turn orchestrator connecting Phase 6.1 leases, 6.2 providers, and 7 tools (Phase 6.3).
+
+Does NOT implement SSE/HTTP endpoints, frontend UI, or a second fallback mechanism.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Literal
+
+import anyio
+from sqlalchemy.orm import Session
+
+from app.ai.provider import (
+    AIProvider,
+    AssistantDeltaEvent,
+    CanonicalToolCall,
+    ProviderCompleteEvent,
+    ProviderErrorEvent,
+    ProviderMessage,
+    ToolCallCompleteEvent,
+    ToolResultMessage,
+)
+from app.ai.tool_registry import GENIE_TOOL_SCHEMAS, execute_genie_tool
+from app.config import Settings
+from app.db.conversation_primitives import (
+    ConversationBusyError,
+    ConversationNotFoundError,
+    IdempotencyConflictError,
+    LeaseLostError,
+    acquire_turn_lease,
+    append_fenced_message,
+    release_turn_lease,
+    renew_turn_lease,
+)
+from app.services.cart_service import view_cart
+from app.services.conversation_service import (
+    build_system_prompt,
+    encode_tool_result_payload,
+    load_turn_trimmed_history,
+)
+from app.services.profile_service import get_profile_for_user
+
+MAX_TOOL_CALLS_PER_TURN = 12
+TOOL_TIMEOUT_SECONDS = 10.0
+
+logger = logging.getLogger("twiggy.genie.orchestrator")
+
+
+@dataclass(frozen=True)
+class TurnStartedEvent:
+    conversation_id: uuid.UUID
+    turn_id: uuid.UUID
+    user_message_id: uuid.UUID
+    seq: int
+    type: Literal["message_started"] = "message_started"
+
+
+@dataclass(frozen=True)
+class ToolStartedEvent:
+    tool_call_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    type: Literal["tool_call_started"] = "tool_call_started"
+
+
+@dataclass(frozen=True)
+class ToolFinishedEvent:
+    tool_call_id: str
+    tool_name: str
+    payload: dict[str, Any]
+    is_error: bool
+    error_code: str | None = None
+    type: Literal["tool_call_finished"] = "tool_call_finished"
+
+
+@dataclass(frozen=True)
+class AssistantTextDeltaEvent:
+    delta: str
+    type: Literal["assistant_delta"] = "assistant_delta"
+
+
+@dataclass(frozen=True)
+class TurnCompletedEvent:
+    turn_id: uuid.UUID
+    assistant_message_id: uuid.UUID
+    content: str
+    provider: str | None
+    model: str | None
+    replayed: bool = False
+    type: Literal["message_completed"] = "message_completed"
+
+
+@dataclass(frozen=True)
+class TurnErrorEvent:
+    code: str
+    message: str
+    retryable: bool
+    type: Literal["error"] = "error"
+
+
+OrchestratorEvent = (
+    TurnStartedEvent
+    | ToolStartedEvent
+    | ToolFinishedEvent
+    | AssistantTextDeltaEvent
+    | TurnCompletedEvent
+    | TurnErrorEvent
+)
+
+
+@dataclass
+class TurnOutcome:
+    status: Literal["completed", "replayed", "error"]
+    turn_id: uuid.UUID
+    assistant_content: str = ""
+    assistant_message_id: uuid.UUID | None = None
+    provider: str | None = None
+    model: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    tool_calls_executed: int = 0
+    events: list[OrchestratorEvent] = field(default_factory=list)
+
+
+class GenieOrchestrator:
+    """Runs one authenticated, lease-fenced conversation turn."""
+
+    def __init__(
+        self,
+        *,
+        provider: AIProvider,
+        session_factory_provider: Callable[[], Any],
+        settings: Settings,
+        tool_timeout_seconds: float = TOOL_TIMEOUT_SECONDS,
+        max_tool_calls_per_turn: int = MAX_TOOL_CALLS_PER_TURN,
+    ) -> None:
+        self._provider = provider
+        self._session_factory_provider = session_factory_provider
+        self._settings = settings
+        self._tool_timeout_seconds = tool_timeout_seconds
+        self._max_tool_calls_per_turn = max_tool_calls_per_turn
+
+    def _acquire(
+        self,
+        conversation_id: uuid.UUID,
+        user_id: uuid.UUID,
+        turn_id: uuid.UUID,
+        content: str,
+        client_turn_id: str | None,
+    ):
+        db: Session = self._session_factory_provider()()
+        try:
+            return acquire_turn_lease(
+                db,
+                conversation_id,
+                user_id,
+                turn_id=turn_id,
+                content=content,
+                client_turn_id=client_turn_id,
+            )
+        finally:
+            db.close()
+
+    def _load_context(
+        self,
+        conversation_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> list[ProviderMessage]:
+        db: Session = self._session_factory_provider()()
+        try:
+            profile = get_profile_for_user(db, user_id)
+            cart = view_cart(db, user_id)
+            sys_prompt = build_system_prompt(profile, cart)
+            history = load_turn_trimmed_history(db, conversation_id)
+            return [ProviderMessage(role="system", content=sys_prompt), *history]
+        finally:
+            db.close()
+
+    def _renew(self, conversation_id: uuid.UUID, turn_id: uuid.UUID) -> bool:
+        db: Session = self._session_factory_provider()()
+        try:
+            return renew_turn_lease(db, conversation_id, turn_id)
+        finally:
+            db.close()
+
+    def _append_msg(self, conversation_id: uuid.UUID, turn_id: uuid.UUID, **kwargs: Any):
+        db: Session = self._session_factory_provider()()
+        try:
+            return append_fenced_message(db, conversation_id, turn_id, **kwargs)
+        finally:
+            db.close()
+
+    def _release(self, conversation_id: uuid.UUID, turn_id: uuid.UUID) -> bool:
+        db: Session = self._session_factory_provider()()
+        try:
+            return release_turn_lease(db, conversation_id, turn_id)
+        finally:
+            db.close()
+
+    def _run_tool_sync(
+        self,
+        *,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        turn_id: uuid.UUID,
+        tool_call_index: int,
+        tool_call: CanonicalToolCall,
+    ):
+        db: Session = self._session_factory_provider()()
+        try:
+            return execute_genie_tool(
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                tool_call_index=tool_call_index,
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                arguments=tool_call.arguments,
+            )
+        finally:
+            db.close()
+
+    async def run_turn(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        user_id: uuid.UUID,
+        content: str,
+        client_turn_id: str | None = None,
+        on_event: Callable[[OrchestratorEvent], Any] | None = None,
+    ) -> TurnOutcome:
+        proposed_turn_id = uuid.uuid4()
+        events: list[OrchestratorEvent] = []
+
+        def _emit(ev: OrchestratorEvent) -> None:
+            events.append(ev)
+            if on_event is not None:
+                on_event(ev)
+
+        try:
+            acq = await anyio.to_thread.run_sync(
+                self._acquire,
+                conversation_id,
+                user_id,
+                proposed_turn_id,
+                content,
+                client_turn_id,
+            )
+        except (ConversationNotFoundError, ConversationBusyError, IdempotencyConflictError) as exc:
+            err_ev = TurnErrorEvent(code=exc.code, message=exc.message, retryable=False)
+            _emit(err_ev)
+            return TurnOutcome(
+                status="error",
+                turn_id=proposed_turn_id,
+                error_code=exc.code,
+                error_message=exc.message,
+                events=events,
+            )
+
+        turn_id = acq.turn_id
+        _emit(
+            TurnStartedEvent(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                user_message_id=acq.user_message.id,
+                seq=acq.user_message.seq,
+            )
+        )
+
+        if acq.status == "replay" and acq.replay_assistant_message is not None:
+            replay_msg = acq.replay_assistant_message
+            replay_text = replay_msg.content or ""
+            if replay_text:
+                _emit(AssistantTextDeltaEvent(delta=replay_text))
+            _emit(
+                TurnCompletedEvent(
+                    turn_id=turn_id,
+                    assistant_message_id=replay_msg.id,
+                    content=replay_text,
+                    provider=replay_msg.provider,
+                    model=replay_msg.model,
+                    replayed=True,
+                )
+            )
+            return TurnOutcome(
+                status="replayed",
+                turn_id=turn_id,
+                assistant_content=replay_text,
+                assistant_message_id=replay_msg.id,
+                provider=replay_msg.provider,
+                model=replay_msg.model,
+                events=events,
+            )
+
+        total_tools_executed = 0
+        try:
+            messages = await anyio.to_thread.run_sync(
+                self._load_context, conversation_id, user_id
+            )
+            max_iters = self._settings.ai_max_tool_iterations
+
+            for iteration in range(1, max_iters + 1):
+                renewed = await anyio.to_thread.run_sync(self._renew, conversation_id, turn_id)
+                if not renewed:
+                    err_ev = TurnErrorEvent(
+                        code="LEASE_LOST",
+                        message="Turn lease expired or was superseded.",
+                        retryable=True,
+                    )
+                    _emit(err_ev)
+                    return TurnOutcome(
+                        status="error",
+                        turn_id=turn_id,
+                        error_code="LEASE_LOST",
+                        error_message=err_ev.message,
+                        tool_calls_executed=total_tools_executed,
+                        events=events,
+                    )
+
+                text_parts: list[str] = []
+                tool_calls: list[CanonicalToolCall] = []
+                used_provider: str | None = None
+                used_model: str | None = None
+                provider_error: ProviderErrorEvent | None = None
+
+                async for ev in self._provider.stream_turn(
+                    messages,
+                    GENIE_TOOL_SCHEMAS,
+                    turn_seq=iteration,
+                ):
+                    if isinstance(ev, AssistantDeltaEvent):
+                        text_parts.append(ev.delta)
+                        _emit(AssistantTextDeltaEvent(delta=ev.delta))
+                    elif isinstance(ev, ToolCallCompleteEvent):
+                        tool_calls.append(ev.tool_call)
+                    elif isinstance(ev, ProviderCompleteEvent):
+                        used_provider = ev.provider
+                        used_model = ev.model
+                    elif isinstance(ev, ProviderErrorEvent):
+                        provider_error = ev
+                        break
+
+                if provider_error is not None:
+                    _emit(
+                        TurnErrorEvent(
+                            code=provider_error.code,
+                            message=provider_error.message,
+                            retryable=provider_error.retryable,
+                        )
+                    )
+                    return TurnOutcome(
+                        status="error",
+                        turn_id=turn_id,
+                        error_code=provider_error.code,
+                        error_message=provider_error.message,
+                        tool_calls_executed=total_tools_executed,
+                        events=events,
+                    )
+
+                if not tool_calls:
+                    final_text = "".join(text_parts)
+                    saved = await anyio.to_thread.run_sync(
+                        partial(
+                            self._append_msg,
+                            conversation_id,
+                            turn_id,
+                            role="assistant",
+                            content=final_text,
+                            provider=used_provider,
+                            model=used_model,
+                        )
+                    )
+                    _emit(
+                        TurnCompletedEvent(
+                            turn_id=turn_id,
+                            assistant_message_id=saved.id,
+                            content=final_text,
+                            provider=used_provider,
+                            model=used_model,
+                            replayed=False,
+                        )
+                    )
+                    return TurnOutcome(
+                        status="completed",
+                        turn_id=turn_id,
+                        assistant_content=final_text,
+                        assistant_message_id=saved.id,
+                        provider=used_provider,
+                        model=used_model,
+                        tool_calls_executed=total_tools_executed,
+                        events=events,
+                    )
+
+                # Execute requested tool calls in canonical order with unique per-turn IDs
+                ordered_calls = sorted(tool_calls, key=lambda c: c.order)
+                for tc in ordered_calls:
+                    if total_tools_executed >= self._max_tool_calls_per_turn:
+                        limit_msg = (
+                            "I reached the maximum number of tool calls for this turn. "
+                            "Please review your current cart or send a follow-up request."
+                        )
+                        saved = await anyio.to_thread.run_sync(
+                            partial(
+                                self._append_msg,
+                                conversation_id,
+                                turn_id,
+                                role="assistant",
+                                content=limit_msg,
+                                provider=used_provider,
+                                model=used_model,
+                            )
+                        )
+                        _emit(AssistantTextDeltaEvent(delta=limit_msg))
+                        _emit(
+                            TurnCompletedEvent(
+                                turn_id=turn_id,
+                                assistant_message_id=saved.id,
+                                content=limit_msg,
+                                provider=used_provider,
+                                model=used_model,
+                            )
+                        )
+                        return TurnOutcome(
+                            status="completed",
+                            turn_id=turn_id,
+                            assistant_content=limit_msg,
+                            assistant_message_id=saved.id,
+                            provider=used_provider,
+                            model=used_model,
+                            tool_calls_executed=total_tools_executed,
+                            events=events,
+                        )
+
+                    call_index = total_tools_executed
+                    total_tools_executed += 1
+                    scoped_id = f"tc_{turn_id.hex[:8]}_{iteration}_{call_index}"
+                    scoped_tc = CanonicalToolCall(
+                        id=scoped_id,
+                        name=tc.name,
+                        arguments=tc.arguments,
+                        order=call_index,
+                        raw_arguments=tc.raw_arguments,
+                        completed=True,
+                    )
+
+                    await anyio.to_thread.run_sync(
+                        partial(
+                            self._append_msg,
+                            conversation_id,
+                            turn_id,
+                            role="tool_call",
+                            tool_name=scoped_tc.name,
+                            tool_call_id=scoped_tc.id,
+                            tool_payload=scoped_tc.arguments,
+                            provider=used_provider,
+                            model=used_model,
+                        )
+                    )
+                    _emit(
+                        ToolStartedEvent(
+                            tool_call_id=scoped_tc.id,
+                            tool_name=scoped_tc.name,
+                            arguments=scoped_tc.arguments,
+                        )
+                    )
+
+                    try:
+                        async with asyncio.timeout(self._tool_timeout_seconds):
+                            tool_res = await anyio.to_thread.run_sync(
+                                partial(
+                                    self._run_tool_sync,
+                                    user_id=user_id,
+                                    conversation_id=conversation_id,
+                                    turn_id=turn_id,
+                                    tool_call_index=call_index,
+                                    tool_call=scoped_tc,
+                                )
+                            )
+                    except TimeoutError:
+                        from app.ai.tool_registry import ToolExecutionResult
+
+                        tool_res = ToolExecutionResult(
+                            tool_call_id=scoped_tc.id,
+                            tool_name=scoped_tc.name,
+                            payload={
+                                "code": "TOOL_TIMEOUT",
+                                "message": f"Tool '{scoped_tc.name}' timed out.",
+                                "details": {},
+                            },
+                            is_error=True,
+                            error_code="TOOL_TIMEOUT",
+                        )
+
+                    await anyio.to_thread.run_sync(
+                        partial(
+                            self._append_msg,
+                            conversation_id,
+                            turn_id,
+                            role="tool_result",
+                            tool_name=tool_res.tool_name,
+                            tool_call_id=tool_res.tool_call_id,
+                            tool_payload=encode_tool_result_payload(
+                                tool_res.payload, is_error=tool_res.is_error
+                            ),
+                        )
+                    )
+                    _emit(
+                        ToolFinishedEvent(
+                            tool_call_id=tool_res.tool_call_id,
+                            tool_name=tool_res.tool_name,
+                            payload=tool_res.payload,
+                            is_error=tool_res.is_error,
+                            error_code=tool_res.error_code,
+                        )
+                    )
+
+                    messages.append(ProviderMessage(role="tool_call", tool_calls=(scoped_tc,)))
+                    messages.append(
+                        ProviderMessage(
+                            role="tool_result",
+                            tool_result=ToolResultMessage(
+                                tool_call_id=tool_res.tool_call_id,
+                                name=tool_res.tool_name,
+                                payload=tool_res.payload,
+                                is_error=tool_res.is_error,
+                            ),
+                        )
+                    )
+
+            # Iteration budget exhausted
+            exhausted_msg = (
+                "I reached the maximum reasoning steps for this request. "
+                "Please check your cart or continue with a simpler request."
+            )
+            saved = await anyio.to_thread.run_sync(
+                lambda: self._append_msg(
+                    conversation_id,
+                    turn_id,
+                    role="assistant",
+                    content=exhausted_msg,
+                )
+            )
+            _emit(AssistantTextDeltaEvent(delta=exhausted_msg))
+            _emit(
+                TurnCompletedEvent(
+                    turn_id=turn_id,
+                    assistant_message_id=saved.id,
+                    content=exhausted_msg,
+                    provider=None,
+                    model=None,
+                )
+            )
+            return TurnOutcome(
+                status="completed",
+                turn_id=turn_id,
+                assistant_content=exhausted_msg,
+                assistant_message_id=saved.id,
+                tool_calls_executed=total_tools_executed,
+                events=events,
+            )
+        except LeaseLostError as exc:
+            err_ev = TurnErrorEvent(code=exc.code, message=exc.message, retryable=True)
+            _emit(err_ev)
+            return TurnOutcome(
+                status="error",
+                turn_id=turn_id,
+                error_code=exc.code,
+                error_message=exc.message,
+                tool_calls_executed=total_tools_executed,
+                events=events,
+            )
+        finally:
+            try:
+                await anyio.to_thread.run_sync(self._release, conversation_id, turn_id)
+            except Exception as exc:  # noqa: BLE001 — never mask cancellation or original error during lease release
+                logger.warning("genie_lease_release_failed error_type=%s", type(exc).__name__)

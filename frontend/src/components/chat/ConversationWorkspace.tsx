@@ -1,0 +1,779 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  LogOut,
+  Menu,
+  MessageSquare,
+  Plus,
+  Receipt,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  User,
+  X,
+} from "lucide-react";
+import { useAuth } from "@/contexts/AuthContext";
+import { useCart } from "@/contexts/CartContext";
+import { useOrderPreview } from "@/contexts/OrderPreviewContext";
+import type { ConversationResponse, DisplayTurn } from "@/lib/api/chat-types";
+import { ApiError } from "@/lib/api/errors";
+import { consumeSseStream } from "@/lib/api/sse";
+import { applySseEventToTurn, buildTurnsFromMessages, generateClientTurnId } from "@/lib/api/turns";
+import { BannerAlert, Button } from "@/components/ui/primitives";
+import { CartDrawer } from "@/components/cart/CartDrawer";
+import { LiveCartPanel } from "@/components/cart/LiveCartPanel";
+import { OrderPreviewDrawer } from "@/components/orders/OrderPreviewDrawer";
+import { ChatComposer } from "./ChatComposer";
+import { ToolActivityStrip } from "./ToolActivityStrip";
+
+const STARTER_PROMPTS = [
+  "Find veg North Indian restaurants open now under ₹350",
+  "Show me Jain-friendly dinner options nearby",
+  "What is currently in my cart?",
+  "Check the status of my latest order",
+];
+
+function formatShortTime(iso: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(iso));
+  } catch {
+    return "";
+  }
+}
+
+export function ConversationWorkspace({
+  initialConversationId,
+}: {
+  initialConversationId?: string;
+}) {
+  const router = useRouter();
+  const { user, isLoading: authLoading, apiClient, signOut } = useAuth();
+  const { handleSseCartUpdated } = useCart();
+  const { openPreview } = useOrderPreview();
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobileCartOpen, setMobileCartOpen] = useState(false);
+  const [conversations, setConversations] = useState<ConversationResponse[]>([]);
+  const [isLoadingList, setIsLoadingList] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [activeConversation, setActiveConversation] = useState<ConversationResponse | null>(null);
+  const [turns, setTurns] = useState<DisplayTurn[]>([]);
+  const [isLoadingConversation, setIsLoadingConversation] = useState(false);
+  const [conversationError, setConversationError] = useState<string | null>(null);
+
+  const [draft, setDraft] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [pendingRetry, setPendingRetry] = useState<{
+    conversationId: string;
+    content: string;
+    clientTurnId: string;
+  } | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const currentUserIdRef = useRef<string | null>(user?.id ?? null);
+  const prevUserIdRef = useRef<string | null>(null);
+  const timelineEndRef = useRef<HTMLDivElement | null>(null);
+
+  currentUserIdRef.current = user?.id ?? null;
+
+  // Clear all conversation state on logout or account switch so nothing leaks across users.
+  useEffect(() => {
+    const currentUserId = user?.id ?? null;
+    if (prevUserIdRef.current !== currentUserId) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+      setConversations([]);
+      setActiveConversation(null);
+      setTurns([]);
+      setDraft("");
+      setIsStreaming(false);
+      setPendingRetry(null);
+      setConversationError(null);
+      setListError(null);
+      setDeleteConfirmId(null);
+      prevUserIdRef.current = currentUserId;
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!authLoading && !user) {
+      router.replace("/auth");
+    }
+  }, [authLoading, user, router]);
+
+  const loadConversations = useCallback(async () => {
+    const requestUserId = user?.id ?? null;
+    if (!requestUserId) return;
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+    setIsLoadingList(true);
+    setListError(null);
+    try {
+      const res = await apiClient.listConversations(1, 30, controller.signal);
+      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) return;
+      setConversations(res.items);
+    } catch (err) {
+      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) return;
+      if (err instanceof ApiError && err.code === "REQUEST_ABORTED") return;
+      setListError(err instanceof Error ? err.message : "Could not load conversation history.");
+    } finally {
+      if (!controller.signal.aborted && currentUserIdRef.current === requestUserId) {
+        setIsLoadingList(false);
+      }
+      if (listAbortRef.current === controller) {
+        listAbortRef.current = null;
+      }
+    }
+  }, [user, apiClient]);
+
+  useEffect(() => {
+    if (authLoading || !user) return;
+    void loadConversations();
+  }, [authLoading, user, loadConversations]);
+
+  const openConversation = useCallback(
+    async (conversationId: string, signal?: AbortSignal) => {
+      setIsLoadingConversation(true);
+      setConversationError(null);
+      try {
+        const detail = await apiClient.getConversation(conversationId, signal);
+        if (signal?.aborted) return;
+        setActiveConversation(detail.conversation);
+        setTurns(buildTurnsFromMessages(detail.messages));
+      } catch (err) {
+        if (signal?.aborted) return;
+        if (err instanceof ApiError && err.code === "REQUEST_ABORTED") return;
+        setConversationError(
+          err instanceof Error ? err.message : "Could not open this conversation."
+        );
+      } finally {
+        if (!signal?.aborted) setIsLoadingConversation(false);
+      }
+    },
+    [apiClient]
+  );
+
+  useEffect(() => {
+    if (authLoading || !user || !initialConversationId) return;
+    const controller = new AbortController();
+    void openConversation(initialConversationId, controller.signal);
+    return () => controller.abort();
+  }, [authLoading, user, initialConversationId, openConversation]);
+
+  useEffect(() => {
+    timelineEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
+  }, [turns]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      listAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function handleNewConversation() {
+    abortRef.current?.abort();
+    setConversationError(null);
+    setPendingRetry(null);
+    setMobileMenuOpen(false);
+    try {
+      const created = await apiClient.createConversation(null);
+      setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+      setActiveConversation(created);
+      setTurns([]);
+      router.push(`/c/${created.id}`);
+    } catch (err) {
+      setConversationError(
+        err instanceof Error ? err.message : "Could not create a new conversation."
+      );
+    }
+  }
+
+  async function handleDeleteConversation(conversationId: string) {
+    setIsDeletingId(conversationId);
+    setListError(null);
+    try {
+      await apiClient.deleteConversation(conversationId);
+      setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+      setDeleteConfirmId(null);
+      if (activeConversation?.id === conversationId) {
+        setActiveConversation(null);
+        setTurns([]);
+        setPendingRetry(null);
+        router.push("/");
+      }
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : "Could not delete conversation.");
+    } finally {
+      setIsDeletingId(null);
+    }
+  }
+
+  function handleStop() {
+    abortRef.current?.abort();
+  }
+
+  async function sendTurn(options: { content: string; clientTurnId: string; conversationId?: string }) {
+    if (isStreaming) return;
+    const trimmed = options.content.trim();
+    if (!trimmed) return;
+    const requestUserId = user?.id ?? null;
+    if (!requestUserId) return;
+
+    setConversationError(null);
+    setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let targetConversation = activeConversation;
+    let targetConversationId = options.conversationId ?? targetConversation?.id;
+
+    try {
+      if (!targetConversationId) {
+        const created = await apiClient.createConversation(trimmed.slice(0, 60), controller.signal);
+        if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) {
+          return;
+        }
+        targetConversation = created;
+        targetConversationId = created.id;
+        setActiveConversation(created);
+        setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+        router.replace(`/c/${created.id}`);
+      }
+    } catch (err) {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (currentUserIdRef.current === requestUserId) {
+        setIsStreaming(false);
+        if (!(err instanceof ApiError && err.code === "REQUEST_ABORTED")) {
+          setConversationError(
+            err instanceof Error ? err.message : "Could not start a conversation."
+          );
+        }
+      }
+      return;
+    }
+
+    const tempTurnId = `client-${options.clientTurnId}`;
+    const optimisticTurn: DisplayTurn = {
+      turnId: tempTurnId,
+      clientTurnId: options.clientTurnId,
+      userContent: trimmed,
+      assistantContent: "",
+      tools: [],
+      commerceEvents: [],
+      state: "streaming",
+      createdAt: new Date().toISOString(),
+    };
+
+    // Reuse existing turn entry on replay/retry, resetting transient response state
+    // so new or replayed deltas never concatenate onto stale partial output.
+    setTurns((prev) => {
+      const idx = prev.findIndex((t) => t.clientTurnId === options.clientTurnId || t.turnId === tempTurnId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = {
+          ...next[idx],
+          assistantContent: "",
+          tools: [],
+          commerceEvents: [],
+          state: "streaming",
+          errorCode: undefined,
+          errorMessage: undefined,
+          retryable: undefined,
+        };
+        return next;
+      }
+      return [...prev, optimisticTurn];
+    });
+    setDraft("");
+
+    let sawTerminal = false;
+    let hadError = false;
+
+    const updateActiveTurn = (updater: (t: DisplayTurn) => DisplayTurn) => {
+      if (currentUserIdRef.current !== requestUserId) return;
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.clientTurnId === options.clientTurnId || t.turnId === tempTurnId ? updater(t) : t
+        )
+      );
+    };
+
+    try {
+      const response = await apiClient.openConversationStream(
+        targetConversationId,
+        { content: trimmed, client_turn_id: options.clientTurnId },
+        controller.signal
+      );
+
+      if (!response.body) {
+        throw new ApiError({
+          status: 500,
+          code: "EMPTY_STREAM",
+          message: "The server returned an empty response stream.",
+        });
+      }
+
+      await consumeSseStream(response.body, {
+        signal: controller.signal,
+        onEvent: (ev) => {
+          if (currentUserIdRef.current !== requestUserId) return;
+          if (ev.event === "cart_updated") {
+            handleSseCartUpdated();
+          }
+          if (ev.event === "message_completed") sawTerminal = true;
+          if (ev.event === "error") {
+            sawTerminal = true;
+            hadError = true;
+            if (ev.data.retryable) {
+              setPendingRetry({
+                conversationId: targetConversationId!,
+                content: trimmed,
+                clientTurnId: options.clientTurnId,
+              });
+            }
+          }
+          updateActiveTurn((t) => applySseEventToTurn(t, ev));
+        },
+        onMalformed: () => {
+          // Non-fatal: continue reading valid frames.
+        },
+      });
+
+      if (currentUserIdRef.current !== requestUserId) return;
+
+      if (!sawTerminal && !controller.signal.aborted) {
+        hadError = true;
+        updateActiveTurn((t) => ({
+          ...t,
+          state: "interrupted",
+          errorCode: "STREAM_CLOSED",
+          errorMessage: "Connection closed before the response completed.",
+          retryable: true,
+        }));
+        setPendingRetry({
+          conversationId: targetConversationId,
+          content: trimmed,
+          clientTurnId: options.clientTurnId,
+        });
+      } else if (!hadError) {
+        setPendingRetry(null);
+      }
+
+      void loadConversations();
+    } catch (err) {
+      if (currentUserIdRef.current !== requestUserId) return;
+      if (err instanceof ApiError && err.code === "REQUEST_ABORTED") {
+        updateActiveTurn((t) => ({
+          ...t,
+          state: "interrupted",
+          errorCode: "CANCELLED",
+          errorMessage: "Response stopped.",
+          retryable: true,
+        }));
+        setPendingRetry({
+          conversationId: targetConversationId,
+          content: trimmed,
+          clientTurnId: options.clientTurnId,
+        });
+      } else if (err instanceof ApiError && err.code === "CONVERSATION_BUSY") {
+        setDraft(trimmed);
+        setTurns((prev) => prev.filter((t) => t.clientTurnId !== options.clientTurnId));
+        setConversationError("Genie is still finishing the previous turn. Please wait a moment and try again.");
+      } else if (err instanceof ApiError && err.code === "IDEMPOTENCY_CONFLICT") {
+        setDraft(trimmed);
+        setTurns((prev) => prev.filter((t) => t.clientTurnId !== options.clientTurnId));
+        setConversationError(
+          "This turn identifier was already used for different message content. Please send again."
+        );
+        setPendingRetry(null);
+      } else {
+        // Preserve draft and client_turn_id for safe retry.
+        setDraft(trimmed);
+        updateActiveTurn((t) => ({
+          ...t,
+          state: "error",
+          errorCode: err instanceof ApiError ? err.code : "NETWORK_ERROR",
+          errorMessage: err instanceof Error ? err.message : "Failed to send message.",
+          retryable: true,
+        }));
+        setPendingRetry({
+          conversationId: targetConversationId,
+          content: trimmed,
+          clientTurnId: options.clientTurnId,
+        });
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (currentUserIdRef.current === requestUserId) {
+        setIsStreaming(false);
+      }
+    }
+  }
+
+  function handleSubmit() {
+    const clientTurnId =
+      pendingRetry && pendingRetry.content === draft.trim()
+        ? pendingRetry.clientTurnId
+        : generateClientTurnId();
+    void sendTurn({ content: draft, clientTurnId });
+  }
+
+  function handleRetry() {
+    if (!pendingRetry) return;
+    void sendTurn(pendingRetry);
+  }
+
+  if (authLoading || !user) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-canvas px-4">
+        <p className="text-sm text-ink-muted">Loading workspace…</p>
+      </main>
+    );
+  }
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col bg-surface">
+      <div className="flex h-14 items-center justify-between border-b border-border px-4">
+        <Link href="/" className="flex items-center gap-2 font-display text-base font-bold text-ink">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand text-white">
+            <Sparkles className="h-4 w-4" aria-hidden="true" />
+          </span>
+          Twiggy Genie
+        </Link>
+        <button
+          type="button"
+          aria-label="Close navigation"
+          onClick={() => setMobileMenuOpen(false)}
+          className="rounded-md p-1 text-ink-secondary hover:bg-surface-muted lg:hidden"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="p-3">
+        <Button onClick={handleNewConversation} className="w-full justify-start" size="md">
+          <Plus className="h-4 w-4" aria-hidden="true" />
+          New Conversation
+        </Button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-2 pb-3">
+        <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+          Conversations
+        </p>
+        {listError && (
+          <div className="px-2 pb-2">
+            <BannerAlert tone="error">{listError}</BannerAlert>
+          </div>
+        )}
+        {isLoadingList && conversations.length === 0 ? (
+          <p className="px-2 py-3 text-xs text-ink-muted">Loading history…</p>
+        ) : conversations.length === 0 ? (
+          <p className="px-2 py-3 text-xs text-ink-muted">
+            No conversations yet. Start a new order chat to discover restaurants.
+          </p>
+        ) : (
+          <ul className="space-y-0.5">
+            {conversations.map((conv) => {
+              const active = activeConversation?.id === conv.id;
+              const confirming = deleteConfirmId === conv.id;
+              return (
+                <li
+                  key={conv.id}
+                  className={`group rounded-[var(--radius-control)] transition-colors ${
+                    active ? "bg-brand-soft/70 text-ink" : "text-ink-secondary hover:bg-surface-muted"
+                  }`}
+                >
+                  <div className="flex items-center gap-1 px-2 py-2">
+                    <Link
+                      href={`/c/${conv.id}`}
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="flex min-w-0 flex-1 items-start gap-2"
+                    >
+                      <MessageSquare
+                        className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${active ? "text-brand" : "text-ink-muted"}`}
+                        aria-hidden="true"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">
+                          {conv.title || "Untitled order chat"}
+                        </span>
+                        <span className="block text-[11px] text-ink-muted">
+                          {formatShortTime(conv.updated_at)}
+                        </span>
+                      </span>
+                    </Link>
+                    {confirming ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label={`Confirm delete ${conv.title || "conversation"}`}
+                          disabled={isDeletingId === conv.id}
+                          onClick={() => void handleDeleteConversation(conv.id)}
+                          className="rounded bg-danger px-1.5 py-0.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Cancel delete"
+                          onClick={() => setDeleteConfirmId(null)}
+                          className="rounded px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-surface"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`Delete ${conv.title || "conversation"}`}
+                        onClick={() => setDeleteConfirmId(conv.id)}
+                        className="rounded p-1 text-ink-muted opacity-0 transition-opacity hover:bg-surface hover:text-danger focus:opacity-100 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      <div className="border-t border-border p-3 space-y-1">
+        <Link
+          href="/orders"
+          onClick={() => setMobileMenuOpen(false)}
+          className="flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-2 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
+        >
+          <Receipt className="h-4 w-4" aria-hidden="true" />
+          <span>Orders</span>
+        </Link>
+        <Link
+          href="/profile"
+          className="flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-2 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
+        >
+          <User className="h-4 w-4" aria-hidden="true" />
+          <span className="truncate">{user.email ?? "Profile"}</span>
+        </Link>
+        <button
+          type="button"
+          onClick={signOut}
+          className="flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-2 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
+        >
+          <LogOut className="h-4 w-4" aria-hidden="true" />
+          Sign Out
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-dvh w-full overflow-hidden bg-canvas">
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden w-[260px] shrink-0 border-r border-border lg:block">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-ink/40"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative z-50 w-[280px] max-w-[85vw] border-r border-border shadow-lg">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Center Conversation Stage */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              aria-label="Open conversations menu"
+              onClick={() => setMobileMenuOpen(true)}
+              className="rounded-md p-1.5 text-ink-secondary hover:bg-surface-muted lg:hidden"
+            >
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            </button>
+            <h1 className="truncate font-display text-base font-semibold text-ink">
+              {activeConversation?.title || "New Order Chat"}
+            </h1>
+          </div>
+          <div className="flex items-center gap-3 lg:hidden">
+            <Link href="/orders" className="text-xs font-medium text-ink-secondary hover:text-ink">
+              Orders
+            </Link>
+            <Link href="/profile" className="text-xs font-medium text-ink-secondary hover:text-ink">
+              Profile
+            </Link>
+          </div>
+        </header>
+
+        <main
+          aria-live="polite"
+          className="flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+        >
+          <div className="mx-auto max-w-3xl space-y-6">
+            {conversationError && (
+              <BannerAlert tone="error" title="Conversation error">
+                {conversationError}
+              </BannerAlert>
+            )}
+
+            {isLoadingConversation ? (
+              <p className="text-sm text-ink-muted">Loading conversation…</p>
+            ) : turns.length === 0 ? (
+              <section className="py-10 text-center sm:py-16">
+                <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-brand-soft text-brand">
+                  <Sparkles className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <h2 className="font-display text-xl font-bold text-ink sm:text-2xl">
+                  What are you craving today?
+                </h2>
+                <p className="mx-auto mt-2 max-w-md text-sm text-ink-secondary">
+                  Tell Genie your cuisine, budget, or dietary needs. All prices, menus, and safety
+                  checks come directly from the commerce engine.
+                </p>
+                <div className="mx-auto mt-6 grid max-w-xl gap-2 text-left sm:grid-cols-2">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => setDraft(prompt)}
+                      className="rounded-[var(--radius-control)] border border-border bg-surface px-3.5 py-2.5 text-sm text-ink-secondary transition-colors hover:border-brand hover:text-ink"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : (
+              turns.map((turn) => (
+                <article key={turn.turnId} className="space-y-3">
+                  {turn.userContent && (
+                    <div className="flex justify-end">
+                      <div className="max-w-[85%] rounded-[var(--radius-card)] bg-ink-accent px-4 py-2.5 text-sm leading-relaxed text-white sm:max-w-[75%]">
+                        <p className="whitespace-pre-wrap">{turn.userContent}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                      <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <ToolActivityStrip tools={turn.tools} />
+
+                      {turn.assistantContent ? (
+                        <p className="whitespace-pre-wrap text-sm leading-relaxed text-ink">
+                          {turn.assistantContent}
+                          {turn.state === "streaming" && (
+                            <span
+                              className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-brand align-text-bottom"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </p>
+                      ) : turn.state === "streaming" ? (
+                        <p className="text-sm text-ink-muted">Thinking…</p>
+                      ) : null}
+
+                      {turn.commerceEvents.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {turn.commerceEvents.map((evName) => (
+                            <span
+                              key={evName}
+                              className="rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary"
+                            >
+                              {evName === "cart_updated"
+                                ? "Cart updated"
+                                : evName === "order_preview_ready"
+                                  ? "Order preview ready"
+                                  : "Confirmation required"}
+                            </span>
+                          ))}
+                          {(turn.commerceEvents.includes("order_preview_ready") ||
+                            turn.commerceEvents.includes("confirmation_required")) && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => void openPreview()}
+                            >
+                              Review & Confirm Order
+                            </Button>
+                          )}
+                        </div>
+                      )}
+
+                      {(turn.state === "error" || turn.state === "interrupted") &&
+                        turn.errorMessage && (
+                          <BannerAlert tone={turn.state === "interrupted" ? "warning" : "error"}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span>{turn.errorMessage}</span>
+                              {turn.retryable && pendingRetry && (
+                                <Button size="sm" variant="secondary" onClick={handleRetry}>
+                                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Retry turn
+                                </Button>
+                              )}
+                            </div>
+                          </BannerAlert>
+                        )}
+                    </div>
+                  </div>
+                </article>
+              ))
+            )}
+            <div ref={timelineEndRef} />
+          </div>
+        </main>
+
+        <CartDrawer open={mobileCartOpen} onOpenChange={setMobileCartOpen} />
+
+        <ChatComposer
+          value={draft}
+          onChange={setDraft}
+          onSubmit={handleSubmit}
+          onStop={handleStop}
+          isStreaming={isStreaming}
+          disabled={isLoadingConversation}
+        />
+      </div>
+
+      {/* Desktop Right Live Cart Panel */}
+      <aside className="hidden w-[360px] shrink-0 border-l border-border bg-surface xl:block">
+        <LiveCartPanel />
+      </aside>
+
+      <OrderPreviewDrawer />
+    </div>
+  );
+}

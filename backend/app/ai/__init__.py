@@ -1,0 +1,51 @@
+"""Provider-neutral AI runtime contracts and adapters (Phase 6.2)."""
+
+from app.ai.gemini_provider import GeminiProvider
+from app.ai.groq_provider import GroqProvider
+from app.ai.provider import (
+    AIProvider,
+    AssistantDeltaEvent,
+    CanonicalToolCall,
+    FallbackAIProvider,
+    ProviderCompleteEvent,
+    ProviderError,
+    ProviderErrorCode,
+    ProviderErrorEvent,
+    ProviderEvent,
+    ProviderMessage,
+    ProviderName,
+    ProviderReadiness,
+    ToolCallCompleteEvent,
+    ToolCallDeltaEvent,
+    ToolCallStartEvent,
+    ToolResultMessage,
+    ToolSchema,
+    UsageEvent,
+    classify_provider_exception,
+    validate_message_tool_pairing,
+)
+
+__all__ = [
+    "AIProvider",
+    "AssistantDeltaEvent",
+    "CanonicalToolCall",
+    "FallbackAIProvider",
+    "GeminiProvider",
+    "GroqProvider",
+    "ProviderCompleteEvent",
+    "ProviderError",
+    "ProviderErrorCode",
+    "ProviderErrorEvent",
+    "ProviderEvent",
+    "ProviderMessage",
+    "ProviderName",
+    "ProviderReadiness",
+    "ToolCallCompleteEvent",
+    "ToolCallDeltaEvent",
+    "ToolCallStartEvent",
+    "ToolResultMessage",
+    "ToolSchema",
+    "UsageEvent",
+    "classify_provider_exception",
+    "validate_message_tool_pairing",
+]

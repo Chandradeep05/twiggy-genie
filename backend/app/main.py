@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Optional
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.health import router as health_router
 from app.api.routes_cart import router as cart_router
 from app.api.routes_catalog import router as catalog_router
+from app.api.routes_chat import router as chat_router
 from app.api.routes_eval import router as eval_router
 from app.api.routes_orders import router as orders_router
 from app.api.routes_profile import router as profile_router
@@ -24,7 +25,7 @@ from app.mcp.server import create_mcp_server
 
 def create_app(
     *,
-    settings_override: Optional[Settings] = None,
+    settings_override: Settings | None = None,
     session_factory_provider: Callable[[], Any] = get_session_factory,
 ) -> FastAPI:
     """Build and configure the FastAPI modular monolith with mounted /mcp server."""
@@ -65,6 +66,7 @@ def create_app(
     app.include_router(catalog_router)
     app.include_router(cart_router)
     app.include_router(orders_router)
+    app.include_router(chat_router)
 
     # Mount root-level MCP Streamable HTTP app AFTER all API routers so /mcp
     # handles POST directly without Starlette's /mcp -> /mcp/ 307 redirect.

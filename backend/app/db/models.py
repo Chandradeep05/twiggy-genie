@@ -579,3 +579,81 @@ class OrderItem(Base):
         CheckConstraint("line_total_paise = unit_price_paise_snapshot * quantity", name="ck_order_items_line_total"),
         Index("ix_order_items_order_id", "order_id"),
     )
+
+
+class Conversation(Base):
+    """User-owned Genie conversation with fenced renewable turn lease (Phase 6.1)."""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    active_turn_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+    active_turn_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+    messages: Mapped[list["ConversationMessage"]] = relationship(
+        back_populates="conversation", passive_deletes=True
+    )
+
+    __table_args__ = (
+        Index("ix_conversations_user_updated", "user_id", updated_at.desc()),
+    )
+
+
+class ConversationMessage(Base):
+    """Persisted conversation turn entry with monotonic seq and idempotency hash (Phase 6.1)."""
+
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    turn_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    client_turn_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    client_turn_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False)
+    content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tool_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    tool_call_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    tool_payload: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    provider: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    model: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    conversation: Mapped["Conversation"] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "seq", name="uq_conv_messages_seq"),
+        CheckConstraint(
+            "role IN ('user', 'assistant', 'tool_call', 'tool_result')",
+            name="ck_conv_messages_role",
+        ),
+        Index(
+            "uq_conv_messages_client_turn",
+            "conversation_id",
+            "client_turn_id",
+            unique=True,
+            postgresql_where=(
+                client_turn_id.isnot(None) & (role == "user")
+            ),
+        ),
+    )

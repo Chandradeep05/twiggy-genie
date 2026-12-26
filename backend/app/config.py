@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -51,12 +51,66 @@ class Settings(BaseSettings):
     trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
 
     # Runtime AI providers (validated when AI phase is enabled)
+    ai_primary_provider: str = "gemini"
+    ai_fallback_provider: Optional[str] = "groq"
     gemini_api_key: Optional[SecretStr] = Field(default=None)
     gemini_model: Optional[str] = None
     groq_api_key: Optional[SecretStr] = Field(default=None)
     groq_model: Optional[str] = None
     ai_request_timeout_seconds: int = Field(default=20, ge=1, le=120)
     ai_max_tool_iterations: int = Field(default=8, ge=1, le=20)
+
+    @field_validator("ai_primary_provider")
+    @classmethod
+    def _validate_ai_primary_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ("gemini", "groq"):
+            raise ValueError(f"Unsupported AI_PRIMARY_PROVIDER: {value!r}; expected 'gemini' or 'groq'.")
+        return normalized
+
+    @field_validator("ai_fallback_provider")
+    @classmethod
+    def _validate_ai_fallback_provider(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not normalized:
+            return None
+        if normalized not in ("gemini", "groq"):
+            raise ValueError(f"Unsupported AI_FALLBACK_PROVIDER: {value!r}; expected 'gemini', 'groq', or empty.")
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_distinct_ai_providers(self) -> "Settings":
+        if (
+            self.ai_fallback_provider is not None
+            and self.ai_fallback_provider == self.ai_primary_provider
+        ):
+            raise ValueError(
+                "AI_FALLBACK_PROVIDER must differ from AI_PRIMARY_PROVIDER (or be empty to disable fallback)."
+            )
+        return self
+
+    @staticmethod
+    def _is_real_config_value(value: Optional[str]) -> bool:
+        if not value:
+            return False
+        stripped = value.strip()
+        if not stripped:
+            return False
+        upper = stripped.upper()
+        return not (upper.startswith("CHANGE_ME") or upper.startswith("UNVERIFIED"))
+
+    def is_provider_configured(self, provider: str) -> bool:
+        """Return True iff provider has a non-placeholder API key and model ID."""
+        name = provider.strip().lower()
+        if name == "gemini":
+            key = self.gemini_api_key.get_secret_value() if self.gemini_api_key else None
+            return self._is_real_config_value(key) and self._is_real_config_value(self.gemini_model)
+        if name == "groq":
+            key = self.groq_api_key.get_secret_value() if self.groq_api_key else None
+            return self._is_real_config_value(key) and self._is_real_config_value(self.groq_model)
+        return False
 
     # MCP Streamable HTTP DNS rebinding protection (comma-separated Host values).
     # Wildcard '*' is rejected so host validation cannot be globally disabled.
