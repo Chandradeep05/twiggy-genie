@@ -27,6 +27,109 @@ from app.ai.provider import (
 )
 from app.config import Settings
 
+GEMINI_API_VERSION = "v1beta"
+# Documented sentinel for historical/cross-model functionCall parts lacking a real signature.
+_UNSIGNED_THOUGHT_SIGNATURE_SENTINEL = b"skip_thought_signature_validator"
+
+
+def sanitize_schema_for_gemini(
+    schema: dict[str, Any],
+    *,
+    _defs: dict[str, Any] | None = None,
+    _visited_refs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Convert Pydantic Draft 2020-12 JSON Schema into Gemini OpenAPI-subset Schema.
+
+    Strips unsupported JSON Schema fields (``additionalProperties``, ``title``,
+    ``default``), resolves local ``#/$defs/...`` refs, uppercases ``type``, and
+    flattens nullable ``anyOf: [T, {"type": "null"}]`` unions into ``nullable: True``
+    while keeping internal Pydantic models and validation untouched.
+    """
+    defs = schema.get("$defs") if _defs is None else _defs
+    if not isinstance(defs, dict):
+        defs = {}
+
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref_name = schema["$ref"].rsplit("/", 1)[-1]
+        if ref_name in defs and isinstance(defs[ref_name], dict) and ref_name not in _visited_refs:
+            return sanitize_schema_for_gemini(
+                defs[ref_name],
+                _defs=defs,
+                _visited_refs=_visited_refs | {ref_name},
+            )
+
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        non_null = [
+            sub
+            for sub in schema["anyOf"]
+            if isinstance(sub, dict) and str(sub.get("type", "")).lower() != "null"
+        ]
+        has_null = any(
+            isinstance(sub, dict) and str(sub.get("type", "")).lower() == "null"
+            for sub in schema["anyOf"]
+        )
+        if len(non_null) == 1:
+            merged = sanitize_schema_for_gemini(
+                non_null[0], _defs=defs, _visited_refs=_visited_refs
+            )
+            if has_null:
+                merged["nullable"] = True
+            if (
+                isinstance(schema.get("description"), str)
+                and schema["description"].strip()
+                and "description" not in merged
+            ):
+                merged["description"] = schema["description"]
+            return merged
+        if non_null:
+            out_union: dict[str, Any] = {
+                "anyOf": [
+                    sanitize_schema_for_gemini(
+                        sub, _defs=defs, _visited_refs=_visited_refs
+                    )
+                    for sub in non_null
+                ]
+            }
+            if has_null:
+                out_union["nullable"] = True
+            if isinstance(schema.get("description"), str) and schema["description"].strip():
+                out_union["description"] = schema["description"]
+            return out_union
+
+    out: dict[str, Any] = {}
+    raw_type = schema.get("type")
+    if isinstance(raw_type, str) and raw_type.strip().lower() != "null":
+        out["type"] = raw_type.strip().upper()
+    if isinstance(schema.get("description"), str) and schema["description"].strip():
+        out["description"] = schema["description"]
+    if isinstance(schema.get("enum"), list):
+        out["enum"] = list(schema["enum"])
+    for num_key in ("minimum", "maximum"):
+        val = schema.get(num_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[num_key] = val
+    for int_key in ("minLength", "maxLength", "minItems", "maxItems"):
+        val = schema.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[int_key] = val
+    if schema.get("nullable") is True:
+        out["nullable"] = True
+
+    props = schema.get("properties")
+    if isinstance(props, dict) and props:
+        out["properties"] = {
+            str(k): sanitize_schema_for_gemini(v, _defs=defs, _visited_refs=_visited_refs)
+            for k, v in props.items()
+            if isinstance(v, dict)
+        }
+    req = schema.get("required")
+    if isinstance(req, list) and req:
+        out["required"] = [str(r) for r in req]
+    items = schema.get("items")
+    if isinstance(items, dict):
+        out["items"] = sanitize_schema_for_gemini(items, _defs=defs, _visited_refs=_visited_refs)
+    return out
+
 
 class GeminiProvider:
     """Google Gemini streaming & tool-calling adapter."""
@@ -49,14 +152,29 @@ class GeminiProvider:
         self._timeout = settings.ai_request_timeout_seconds
         self._client = client
 
+    @property
+    def timeout_seconds(self) -> int:
+        return self._timeout
+
     def readiness(self) -> ProviderReadiness:
         if not self._settings.is_provider_configured("gemini"):
             return "not_configured"
         return "configured_unverified"
 
+    @staticmethod
+    def build_client_http_options() -> gt.HttpOptions:
+        """Build explicit SDK HTTP options so fallback/retry remains owned by FallbackAIProvider."""
+        return gt.HttpOptions(
+            api_version=GEMINI_API_VERSION,
+            retry_options=gt.HttpRetryOptions(attempts=1),
+        )
+
     def _get_client(self) -> Any:
         if self._client is None:
-            self._client = genai.Client(api_key=self._api_key)
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=self.build_client_http_options(),
+            )
         return self._client
 
     @staticmethod
@@ -96,10 +214,14 @@ class GeminiProvider:
                     gt.Content(role="model", parts=[gt.Part.from_text(text=msg.content or "")])
                 )
             elif msg.role == "tool_call":
-                parts = [
-                    gt.Part.from_function_call(name=tc.name, args=dict(tc.arguments))
-                    for tc in msg.tool_calls
-                ]
+                parts = []
+                for idx, tc in enumerate(msg.tool_calls):
+                    fc_part = gt.Part.from_function_call(name=tc.name, args=dict(tc.arguments))
+                    if tc.thought_signature is not None:
+                        fc_part.thought_signature = tc.thought_signature
+                    elif idx == 0:
+                        fc_part.thought_signature = _UNSIGNED_THOUGHT_SIGNATURE_SENTINEL
+                    parts.append(fc_part)
                 if parts:
                     contents.append(gt.Content(role="model", parts=parts))
 
@@ -115,11 +237,35 @@ class GeminiProvider:
             gt.FunctionDeclaration(
                 name=t.name,
                 description=t.description,
-                parameters=t.parameters,
+                parameters=sanitize_schema_for_gemini(t.parameters),
             )
             for t in tools
         ]
         return [gt.Tool(function_declarations=declarations)]
+
+    @staticmethod
+    def build_tool_declarations_payload(
+        tools: Sequence[ToolSchema],
+    ) -> list[dict[str, Any]] | None:
+        """Build camelCase REST ``functionDeclarations`` dicts using public SDK APIs.
+
+        ``google-genai==3.12.0`` dumps nested ``gt.FunctionDeclaration`` models via
+        ``model_dump(exclude_none=True)`` without ``by_alias=True``, which leaks
+        snake_case keys (``max_length``, ``max_items``, ``any_of``) on the wire.
+        Serializing each validated declaration with ``by_alias=True`` and passing
+        it via public ``HttpOptions(extra_body=...)`` guarantees canonical camelCase
+        JSON for Gemini ``v1beta``.
+        """
+        if not tools:
+            return None
+        return [
+            gt.FunctionDeclaration(
+                name=t.name,
+                description=t.description,
+                parameters=sanitize_schema_for_gemini(t.parameters),
+            ).model_dump(exclude_none=True, by_alias=True, mode="json")
+            for t in tools
+        ]
 
     async def stream_turn(
         self,
@@ -141,11 +287,16 @@ class GeminiProvider:
         try:
             validate_message_tool_pairing(messages)
             system_instruction, contents = self.build_request_contents(messages)
-            gemini_tools = self.build_tools(tools)
+            tool_decls = self.build_tool_declarations_payload(tools)
+            http_options = (
+                gt.HttpOptions(extra_body={"tools": [{"functionDeclarations": tool_decls}]})
+                if tool_decls is not None
+                else None
+            )
             config = gt.GenerateContentConfig(
                 system_instruction=system_instruction,
-                tools=gemini_tools,
                 temperature=temperature,
+                http_options=http_options,
             )
 
             client = self._get_client()
@@ -191,12 +342,15 @@ class GeminiProvider:
                                     )
                                     return
                                 canonical_id = f"tc_{turn_seq}_{tc_index}"
+                                raw_sig = getattr(part, "thought_signature", None)
+                                thought_sig = raw_sig if isinstance(raw_sig, bytes) else None
                                 tc = CanonicalToolCall(
                                     id=canonical_id,
                                     name=fc_name,
                                     arguments=dict(args_raw),
                                     order=tc_index,
                                     completed=True,
+                                    thought_signature=thought_sig,
                                 )
                                 yield ToolCallStartEvent(
                                     provider=self.name,

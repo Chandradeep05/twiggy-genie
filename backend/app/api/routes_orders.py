@@ -64,8 +64,10 @@ def post_order_preview(
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderPreviewResponse:
+    is_eval = user.auth_method == "opaque_token" and user.is_eval
+    channel = "eval_mcp" if is_eval else ("web_human" if user.auth_method == "supabase_jwt" else "pending")
     try:
-        return preview_order(db, user.user_id)
+        return preview_order(db, user.user_id, is_eval=is_eval, approval_channel=channel)
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
     except Exception as exc:
@@ -83,8 +85,17 @@ def post_order_preview_acknowledge(
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderPreviewResponse:
+    is_eval = user.auth_method == "opaque_token" and user.is_eval
+    channel = "eval_mcp" if is_eval else ("web_human" if user.auth_method == "supabase_jwt" else "mcp")
     try:
-        return acknowledge_preview(db, user.user_id, preview_session_id, payload)
+        return acknowledge_preview(
+            db,
+            user.user_id,
+            preview_session_id,
+            payload,
+            is_eval=is_eval,
+            approval_channel=channel,
+        )
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
     except Exception as exc:
@@ -97,8 +108,10 @@ def post_order_confirm(
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderResponse:
+    is_eval = user.auth_method == "opaque_token" and user.is_eval
+    channel = "eval_mcp" if is_eval else ("web_human" if user.auth_method == "supabase_jwt" else "mcp")
     try:
-        return place_order(db, user.user_id, payload)
+        return place_order(db, user.user_id, payload, is_eval=is_eval, caller_channel=channel)
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
     except Exception as exc:

@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+import re
+import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
+
+from app.logging import redact_text
+
+_in_telemetry_callback: ContextVar[bool] = ContextVar(
+    "twiggy_in_telemetry_callback", default=False
+)
 
 ProviderName = Literal["gemini", "groq"]
 
@@ -76,6 +85,7 @@ class CanonicalToolCall:
     order: int
     raw_arguments: str | None = None
     completed: bool = True
+    thought_signature: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +235,37 @@ def _extract_status_code(exc: BaseException) -> int | None:
     return None
 
 
+_CONTROL_AND_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+_MAX_PROVIDER_ERROR_DETAIL_CHARS = 180
+
+
+def _sanitize_provider_error_summary(exc: BaseException, *, max_chars: int = _MAX_PROVIDER_ERROR_DETAIL_CHARS) -> str:
+    """Extract a secret-safe, length-bounded diagnostic snippet from SDK HTTP 400 errors.
+
+    Uses structured ``status`` / ``message`` fields when present (e.g. google-genai
+    ``APIError``) and never serializes raw request payloads, headers, or ``details``.
+    """
+    parts: list[str] = []
+    err_status = getattr(exc, "status", None)
+    if isinstance(err_status, str) and err_status.strip():
+        parts.append(err_status.strip())
+    err_msg = getattr(exc, "message", None)
+    if isinstance(err_msg, str) and err_msg.strip():
+        parts.append(err_msg.strip())
+    if not parts:
+        raw = str(exc).strip()
+        if raw:
+            parts.append(raw)
+    if not parts:
+        return ""
+    combined = " — ".join(parts)
+    scrubbed = redact_text(combined)
+    scrubbed = _CONTROL_AND_WS_RE.sub(" ", scrubbed).strip()
+    if len(scrubbed) > max_chars:
+        return scrubbed[:max_chars] + "..."
+    return scrubbed
+
+
 def classify_provider_exception(provider: ProviderName, exc: BaseException) -> ProviderError:
     """Normalize SDK exceptions into secret-safe ProviderError instances."""
     if isinstance(exc, ProviderError):
@@ -248,6 +289,20 @@ def classify_provider_exception(provider: ProviderName, exc: BaseException) -> P
         )
 
     status = _extract_status_code(exc)
+    if status == 400:
+        detail = _sanitize_provider_error_summary(exc)
+        msg = (
+            f"{provider} rejected the request (HTTP 400): {detail}"
+            if detail
+            else f"{provider} rejected the request (HTTP 400)."
+        )
+        return ProviderError(
+            "PROVIDER_PROTOCOL_ERROR",
+            msg,
+            provider=provider,
+            retryable=False,
+            http_status=400,
+        )
     if status in (401, 403):
         return ProviderError(
             "PROVIDER_INVALID_CREDENTIALS",
@@ -309,6 +364,25 @@ def classify_provider_exception(provider: ProviderName, exc: BaseException) -> P
     )
 
 
+@dataclass(frozen=True)
+class ProviderAttemptTelemetry:
+    """Secret-safe per-attempt telemetry emitted by ``FallbackAIProvider``."""
+
+    provider: str
+    model: str | None
+    role: Literal["primary", "fallback"]
+    turn_seq: int
+    latency_ms: int
+    outcome: Literal["completed", "fallback_triggered", "error", "stream_interrupted"]
+    error_code: ProviderErrorCode | None = None
+    http_status: int | None = None
+    fallback_activated: bool = False
+    first_chunk_ms: int | None = None
+    chunks_received: int = 0
+    failure_phase: Literal["before_first_chunk", "after_stream_started"] | None = None
+    timeout_seconds: int | None = None
+
+
 class FallbackAIProvider:
     """Executes primary provider and falls back ONLY before any output or tool event.
 
@@ -320,9 +394,27 @@ class FallbackAIProvider:
       ``PROVIDER_STREAM_INTERRUPTED`` (``retryable=True``).
     """
 
-    def __init__(self, primary: AIProvider, fallback: AIProvider | None = None) -> None:
+    def __init__(
+        self,
+        primary: AIProvider,
+        fallback: AIProvider | None = None,
+        *,
+        on_telemetry: Callable[[ProviderAttemptTelemetry], None] | None = None,
+    ) -> None:
         self.primary = primary
         self.fallback = fallback
+        self._on_telemetry = on_telemetry
+
+    def _emit_telemetry(self, entry: ProviderAttemptTelemetry) -> None:
+        if self._on_telemetry is None or _in_telemetry_callback.get():
+            return
+        token = _in_telemetry_callback.set(True)
+        try:
+            self._on_telemetry(entry)
+        except Exception:  # noqa: BLE001 — telemetry is best-effort; never disrupt provider or cancel signals
+            return
+        finally:
+            _in_telemetry_callback.reset(token)
 
     async def stream_turn(
         self,
@@ -344,29 +436,63 @@ class FallbackAIProvider:
             )
             return
 
-        candidates: list[AIProvider] = [self.primary]
+        candidates: list[tuple[Literal["primary", "fallback"], AIProvider]] = [
+            ("primary", self.primary)
+        ]
         if self.fallback is not None:
-            candidates.append(self.fallback)
+            candidates.append(("fallback", self.fallback))
 
-        for idx, provider in enumerate(candidates):
+        fallback_activated = False
+        for idx, (role, provider) in enumerate(candidates):
             is_last = idx == len(candidates) - 1
             emitted_text = False
             emitted_tool = False
+            first_chunk_ms: int | None = None
+            chunks_received = 0
+            counted_tool_call_ids: set[str] = set()
+            started = time.monotonic()
+            prov_name = str(getattr(provider, "name", role))
+            prov_model = getattr(provider, "model", None)
+            raw_timeout = getattr(provider, "timeout_seconds", getattr(provider, "_timeout", None))
+            timeout_seconds = (
+                raw_timeout
+                if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool)
+                else None
+            )
+
+            def _record_chunk(counted: bool = True, *, start_ts: float = started) -> None:
+                nonlocal first_chunk_ms, chunks_received
+                if first_chunk_ms is None:
+                    first_chunk_ms = int((time.monotonic() - start_ts) * 1000)
+                if counted:
+                    chunks_received += 1
 
             async for event in provider.stream_turn(
                 messages, tools, turn_seq=turn_seq, temperature=temperature
             ):
                 if isinstance(event, AssistantDeltaEvent):
                     emitted_text = True
+                    _record_chunk(True)
                     yield event
                     continue
 
                 if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent, ToolCallCompleteEvent)):
                     emitted_tool = True
+                    if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent)):
+                        counted_tool_call_ids.add(event.tool_call_id)
+                        _record_chunk(True)
+                    else:
+                        is_new_tool_chunk = event.tool_call.id not in counted_tool_call_ids
+                        counted_tool_call_ids.add(event.tool_call.id)
+                        _record_chunk(is_new_tool_chunk)
                     yield event
                     continue
 
                 if isinstance(event, ProviderErrorEvent):
+                    latency_ms = int((time.monotonic() - started) * 1000)
+                    failure_phase: Literal["before_first_chunk", "after_stream_started"] = (
+                        "after_stream_started" if chunks_received > 0 else "before_first_chunk"
+                    )
                     can_fallback = (
                         not is_last
                         and not emitted_text
@@ -374,10 +500,45 @@ class FallbackAIProvider:
                         and event.code in _FALLBACK_ELIGIBLE_CODES
                     )
                     if can_fallback:
+                        fallback_activated = True
+                        self._emit_telemetry(
+                            ProviderAttemptTelemetry(
+                                provider=prov_name,
+                                model=prov_model,
+                                role=role,
+                                turn_seq=turn_seq,
+                                latency_ms=latency_ms,
+                                outcome="fallback_triggered",
+                                error_code=event.code,
+                                http_status=event.http_status,
+                                fallback_activated=True,
+                                first_chunk_ms=first_chunk_ms,
+                                chunks_received=chunks_received,
+                                failure_phase=failure_phase,
+                                timeout_seconds=timeout_seconds,
+                            )
+                        )
                         # Safe pre-output fallback to next provider.
                         break
 
                     if emitted_text:
+                        self._emit_telemetry(
+                            ProviderAttemptTelemetry(
+                                provider=prov_name,
+                                model=prov_model,
+                                role=role,
+                                turn_seq=turn_seq,
+                                latency_ms=latency_ms,
+                                outcome="stream_interrupted",
+                                error_code="PROVIDER_STREAM_INTERRUPTED",
+                                http_status=event.http_status,
+                                fallback_activated=fallback_activated,
+                                first_chunk_ms=first_chunk_ms,
+                                chunks_received=chunks_received,
+                                failure_phase=failure_phase,
+                                timeout_seconds=timeout_seconds,
+                            )
+                        )
                         yield ProviderErrorEvent(
                             provider=event.provider,
                             code="PROVIDER_STREAM_INTERRUPTED",
@@ -386,10 +547,43 @@ class FallbackAIProvider:
                             http_status=event.http_status,
                         )
                     else:
+                        self._emit_telemetry(
+                            ProviderAttemptTelemetry(
+                                provider=prov_name,
+                                model=prov_model,
+                                role=role,
+                                turn_seq=turn_seq,
+                                latency_ms=latency_ms,
+                                outcome="error",
+                                error_code=event.code,
+                                http_status=event.http_status,
+                                fallback_activated=fallback_activated,
+                                first_chunk_ms=first_chunk_ms,
+                                chunks_received=chunks_received,
+                                failure_phase=failure_phase,
+                                timeout_seconds=timeout_seconds,
+                            )
+                        )
                         yield event
                     return
 
                 yield event
             else:
                 # Stream completed normally without error event.
+                latency_ms = int((time.monotonic() - started) * 1000)
+                self._emit_telemetry(
+                    ProviderAttemptTelemetry(
+                        provider=prov_name,
+                        model=prov_model,
+                        role=role,
+                        turn_seq=turn_seq,
+                        latency_ms=latency_ms,
+                        outcome="completed",
+                        fallback_activated=fallback_activated,
+                        first_chunk_ms=first_chunk_ms,
+                        chunks_received=chunks_received,
+                        failure_phase=None,
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
                 return

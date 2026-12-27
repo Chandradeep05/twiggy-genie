@@ -44,6 +44,7 @@ from app.db.models import (
     CartItem,
     CartMutation,
     Confirmation,
+    Conversation,
     Dish,
     OrderPreviewSession,
     Profile,
@@ -64,7 +65,8 @@ from app.services.profile_service import get_profile_for_user
 from app.services.safety_service import (
     check_dish_allergens,
     is_diet_compatible,
-    normalize_user_allergens,
+    merge_allergens,
+    merge_strictest_diet,
 )
 
 DELIVERY_FEE_PAISE = 3000
@@ -118,16 +120,21 @@ def compute_mutation_fingerprint(
     dish_id: Optional[str] = None,
     quantity: Optional[int] = None,
     mode: Optional[str] = None,
+    diet: Optional[str] = None,
+    allergens: Optional[list[str]] = None,
 ) -> str:
     """Compute a deterministic 64-char SHA-256 hex digest of a canonical cart request."""
-    payload: dict[str, str | int | None] = {
+    payload: dict[str, str | int | list[str] | None] = {
         "op": operation,
         "expected_version": expected_version,
     }
     if operation == "mutate_cart":
+        diet_clean = diet.strip().lower() if isinstance(diet, str) else None
         payload["dish_id"] = dish_id
         payload["quantity"] = quantity
         payload["mode"] = mode
+        payload["diet"] = merge_strictest_diet(diet_clean)
+        payload["allergens"] = sorted(merge_allergens(allergens))
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -136,6 +143,8 @@ def _empty_cart_response(
     *,
     cart_id: Optional[uuid.UUID] = None,
     version: int = 0,
+    active_diet: Optional[str] = None,
+    active_allergens: Optional[list[str]] = None,
     idempotent_replay: bool = False,
 ) -> CartResponse:
     return CartResponse(
@@ -152,7 +161,9 @@ def _empty_cart_response(
         is_simulation_policy=True,
         has_stale_items=False,
         stale_reasons=[],
-        cross_contamination_warning=False,
+        cross_contamination_warning=bool(active_allergens),
+        active_diet=active_diet,
+        active_allergens=list(active_allergens or []),
         warnings=[],
         idempotent_replay=idempotent_replay,
     )
@@ -177,12 +188,142 @@ def _fetch_restaurant_safe(db: Session, restaurant_id: str):
     ).one_or_none()
 
 
-def _effective_profile_safety(profile: Optional[Profile]) -> tuple[str, list[str], bool]:
-    if profile is None:
-        return "nonveg", [], False
-    norm = normalize_user_allergens(list(profile.allergens or []))
-    combined = norm.canonical + norm.unsupported
-    return profile.diet, combined, bool(combined)
+def _effective_profile_safety(
+    profile: Optional[Profile],
+    cart: Optional[Cart] = None,
+    *,
+    extra_diet: Optional[str] = None,
+    extra_allergens: Optional[list[str]] = None,
+) -> tuple[str, list[str], bool]:
+    """Merge profile + persisted cart/session + per-request constraints monotonically."""
+    merged_diet = merge_strictest_diet(
+        profile.diet if profile else "nonveg",
+        cart.active_diet if cart is not None else None,
+        extra_diet,
+    ) or "nonveg"
+    combined = merge_allergens(
+        list(profile.allergens or []) if profile else [],
+        list(cart.active_allergens or []) if cart is not None else [],
+        list(extra_allergens or []),
+    )
+    return merged_diet, combined, bool(combined)
+
+
+def record_session_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    diet: Optional[str] = None,
+    allergens: Optional[list[str]] = None,
+    conversation_id: Optional[uuid.UUID] = None,
+) -> tuple[Optional[str], list[str]]:
+    """Persist strictest diet and union of allergens onto cart (and conversation if provided).
+
+    Strictly monotonic: never removes or weakens previously declared constraints,
+    and avoids creating a cart row when the incoming values do not tighten
+    beyond the user's existing profile and cart constraints.
+    """
+    norm_diet = merge_strictest_diet(diet)
+    norm_allergens = merge_allergens(allergens)
+    existing_cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    profile = get_profile_for_user(db, user_id)
+
+    current_diet = merge_strictest_diet(
+        profile.diet if profile else None,
+        existing_cart.active_diet if existing_cart is not None else None,
+    )
+    current_allergens = merge_allergens(
+        list(profile.allergens or []) if profile else [],
+        list(existing_cart.active_allergens or []) if existing_cart is not None else [],
+    )
+    proposed_diet = merge_strictest_diet(current_diet, norm_diet)
+    proposed_allergens = merge_allergens(current_allergens, norm_allergens)
+    tightens = (proposed_diet != current_diet) or (
+        set(proposed_allergens) != set(current_allergens)
+    )
+
+    conv_changed = False
+    if conversation_id is not None and (norm_diet is not None or norm_allergens):
+        conv = db.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id, Conversation.user_id == user_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if conv is not None:
+            new_cd = merge_strictest_diet(conv.constraint_diet, norm_diet)
+            new_ca = merge_allergens(list(conv.constraint_allergens or []), norm_allergens)
+            if new_cd != conv.constraint_diet or set(new_ca) != set(conv.constraint_allergens or []):
+                conv.constraint_diet = new_cd
+                conv.constraint_allergens = new_ca
+                conv_changed = True
+
+    if not tightens:
+        if conv_changed:
+            db.commit()
+        return current_diet, current_allergens
+
+    cart, _ = _acquire_and_lock_cart(db, user_id)
+    new_diet = merge_strictest_diet(cart.active_diet, norm_diet)
+    new_allergens = merge_allergens(list(cart.active_allergens or []), norm_allergens)
+    changed = (new_diet != cart.active_diet) or (
+        set(new_allergens) != set(cart.active_allergens or [])
+    )
+    if changed:
+        cart.active_diet = new_diet
+        cart.active_allergens = new_allergens
+        cart.updated_at = func.now()
+        # Any tightened constraint invalidates outstanding previews/confirmations.
+        invalidate_cart_previews_and_confirmations(db, cart.id)
+
+    db.commit()
+    return merge_strictest_diet(profile.diet if profile else None, new_diet), merge_allergens(
+        list(profile.allergens or []) if profile else [], new_allergens
+    )
+
+
+def _has_any_mutation(db: Session, cart_id: uuid.UUID) -> bool:
+    return (
+        db.execute(
+            select(CartMutation.id).where(CartMutation.cart_id == cart_id).limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
+
+
+def _is_constraint_only_cart(
+    db: Session,
+    cart: Cart,
+    *,
+    created_now: bool,
+    items: list[CartItem],
+) -> bool:
+    """Return True if a cart row exists solely to hold safety constraints prior to any cart mutation."""
+    return (
+        (not created_now)
+        and cart.version == 1
+        and cart.restaurant_id is None
+        and not items
+        and not _has_any_mutation(db, cart.id)
+    )
+
+
+def get_effective_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    profile: Optional[Profile] = None,
+) -> tuple[Optional[str], list[str]]:
+    """Strictly read-only helper merging profile and persisted cart/session constraints."""
+    resolved_profile = profile if profile is not None else get_profile_for_user(db, user_id)
+    cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    merged_diet = merge_strictest_diet(
+        resolved_profile.diet if resolved_profile else None,
+        cart.active_diet if cart is not None else None,
+    )
+    merged_allergens = merge_allergens(
+        list(resolved_profile.allergens or []) if resolved_profile else [],
+        list(cart.active_allergens or []) if cart is not None else [],
+    )
+    return merged_diet, merged_allergens
 
 
 def _build_cart_response(
@@ -193,11 +334,14 @@ def _build_cart_response(
     *,
     now_utc: Optional[datetime] = None,
     idempotent_replay: bool = False,
+    virtual_empty: bool = False,
 ) -> CartResponse:
     if not items or cart.restaurant_id is None:
         return _empty_cart_response(
-            cart_id=cart.id,
-            version=cart.version,
+            cart_id=None if virtual_empty else cart.id,
+            version=0 if virtual_empty else cart.version,
+            active_diet=cart.active_diet,
+            active_allergens=list(cart.active_allergens or []),
             idempotent_replay=idempotent_replay,
         )
 
@@ -208,7 +352,7 @@ def _build_cart_response(
         for d in db.execute(select(Dish).where(Dish.id.in_(dish_ids))).scalars().all()
     }
 
-    user_diet, user_allergens, has_allergens = _effective_profile_safety(profile)
+    user_diet, user_allergens, has_allergens = _effective_profile_safety(profile, cart)
     user_lat = profile.lat if profile else None
     user_lng = profile.lng if profile else None
 
@@ -348,6 +492,8 @@ def _build_cart_response(
         has_stale_items=has_stale,
         stale_reasons=cart_stale_reasons,
         cross_contamination_warning=any_cross_contam,
+        active_diet=cart.active_diet,
+        active_allergens=list(cart.active_allergens or []),
         warnings=warnings,
         idempotent_replay=idempotent_replay,
     )
@@ -493,7 +639,133 @@ def view_cart(
         .all()
     )
     profile = get_profile_for_user(db, user_id)
-    return _build_cart_response(db, cart, items, profile, now_utc=now_utc)
+    constraint_only = _is_constraint_only_cart(db, cart, created_now=False, items=items)
+    return _build_cart_response(
+        db, cart, items, profile, now_utc=now_utc, virtual_empty=constraint_only
+    )
+
+
+def _tightens_constraints(
+    profile: Optional[Profile],
+    cart: Optional[Cart],
+    req_diet: Optional[str],
+    req_allergens: list[str],
+) -> bool:
+    """Return True iff incoming request constraints tighten effective (profile + cart) safety."""
+    if req_diet is None and not req_allergens:
+        return False
+    cur_diet = merge_strictest_diet(
+        profile.diet if profile else None,
+        cart.active_diet if cart is not None else None,
+    )
+    cur_allergens = merge_allergens(
+        list(profile.allergens or []) if profile else [],
+        list(cart.active_allergens or []) if cart is not None else [],
+    )
+    prop_diet = merge_strictest_diet(cur_diet, req_diet)
+    prop_allergens = merge_allergens(cur_allergens, req_allergens)
+    return (prop_diet != cur_diet) or (set(prop_allergens) != set(cur_allergens))
+
+
+def _refresh_replay_safety_response(
+    db: Session,
+    user_id: uuid.UUID,
+    replayed: CartResponse,
+) -> CartResponse:
+    """Overlay live cart/profile safety state onto a replayed CartResponse without mutating history.
+
+    Preserves the stored ``CartMutation.response_payload`` untouched in PostgreSQL
+    while preventing callers/LLMs from seeing falsely "safe" stale safety fields.
+    """
+    cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    profile = get_profile_for_user(db, user_id)
+    live_diet, live_allergens, has_allergens = _effective_profile_safety(profile, cart)
+    active_diet = cart.active_diet if cart is not None else None
+    active_allergens = list(cart.active_allergens or []) if cart is not None else []
+
+    if not replayed.items:
+        return replayed.model_copy(
+            update={
+                "active_diet": active_diet,
+                "active_allergens": active_allergens,
+                "cross_contamination_warning": has_allergens or replayed.cross_contamination_warning,
+            }
+        )
+
+    dish_ids = [item.dish_id for item in replayed.items]
+    dishes = {
+        d.id: d
+        for d in db.execute(select(Dish).where(Dish.id.in_(dish_ids))).scalars().all()
+    }
+    _SAFETY_CODES: set[CartErrorCode] = {
+        "DIETARY_CONFLICT",
+        "ALLERGEN_CONFLICT",
+        "UNKNOWN_ALLERGEN_COVERAGE",
+    }
+
+    updated_items: list[CartItemResponse] = []
+    merged_cart_reasons: list[CartErrorCode] = [
+        r for r in replayed.stale_reasons if r not in _SAFETY_CODES
+    ]
+    seen_reasons: set[CartErrorCode] = set(merged_cart_reasons)
+    any_cross_contam = has_allergens
+
+    for item in replayed.items:
+        non_safety_reasons = [r for r in item.stale_reasons if r not in _SAFETY_CODES]
+        dish = dishes.get(item.dish_id)
+        if dish is None:
+            item_reasons = list(non_safety_reasons)
+            safety_status = item.safety_status
+            safety_reason = item.safety_reason
+            cross_contam = item.cross_contamination_warning
+        else:
+            item_reasons = list(non_safety_reasons)
+            diet_ok = is_diet_compatible(dish.veg_type, dish.jain_friendly, live_diet)
+            if not diet_ok:
+                item_reasons.append("DIETARY_CONFLICT")
+            al_res = check_dish_allergens(
+                dish.allergens, dish.allergens_verified_complete, live_allergens
+            )
+            cross_contam = al_res.cross_contamination_warning
+            if not al_res.eligible:
+                item_reasons.append(
+                    "ALLERGEN_CONFLICT"
+                    if al_res.code == "ALLERGEN_CONFLICT"
+                    else "UNKNOWN_ALLERGEN_COVERAGE"
+                )
+            safety_status = al_res.code if diet_ok else "DIETARY_CONFLICT"
+            safety_reason = (
+                al_res.reason if diet_ok else f"Dish does not satisfy '{live_diet}' diet."
+            )
+
+        if cross_contam:
+            any_cross_contam = True
+        for code in item_reasons:
+            if code not in seen_reasons:
+                merged_cart_reasons.append(code)
+                seen_reasons.add(code)
+
+        updated_items.append(
+            item.model_copy(
+                update={
+                    "safety_status": safety_status,
+                    "safety_reason": safety_reason,
+                    "cross_contamination_warning": cross_contam,
+                    "stale_reasons": item_reasons,
+                }
+            )
+        )
+
+    return replayed.model_copy(
+        update={
+            "items": updated_items,
+            "active_diet": active_diet,
+            "active_allergens": active_allergens,
+            "cross_contamination_warning": any_cross_contam,
+            "has_stale_items": bool(merged_cart_reasons),
+            "stale_reasons": merged_cart_reasons,
+        }
+    )
 
 
 def mutate_cart(
@@ -504,24 +776,38 @@ def mutate_cart(
     now_utc: Optional[datetime] = None,
 ) -> CartResponse:
     """Atomically add, set, or remove a cart item with idempotency and safety checks."""
+    req_diet = merge_strictest_diet(getattr(request, "diet", None))
+    req_allergens = merge_allergens(getattr(request, "allergens", None))
     fingerprint = compute_mutation_fingerprint(
         operation="mutate_cart",
         expected_version=request.expected_version,
         dish_id=request.dish_id,
         quantity=request.quantity,
         mode=request.mode,
+        diet=req_diet,
+        allergens=req_allergens,
     )
+    constraints_tightened = False
     try:
         cart, created_now = _acquire_and_lock_cart(db, user_id)
         items = _lock_cart_items(db, cart.id)
+        profile = get_profile_for_user(db, user_id)
+        constraints_tightened = _tightens_constraints(profile, cart, req_diet, req_allergens)
 
         # Mandatory §7 ordering: check idempotency BEFORE expected_version.
         replayed = _check_idempotency(db, cart.id, request.mutation_id, fingerprint)
         if replayed is not None:
             db.rollback()
-            return replayed
+            if constraints_tightened:
+                record_session_safety_constraints(
+                    db, user_id, diet=req_diet, allergens=req_allergens
+                )
+            return _refresh_replay_safety_response(db, user_id, replayed)
 
-        logical_version = 0 if created_now else cart.version
+        constraint_only = _is_constraint_only_cart(
+            db, cart, created_now=created_now, items=items
+        )
+        logical_version = 0 if (created_now or constraint_only) else cart.version
         if request.expected_version is not None and request.expected_version != logical_version:
             raise CartServiceError(
                 "CART_VERSION_CONFLICT",
@@ -535,8 +821,19 @@ def mutate_cart(
 
         items_by_dish = {ci.dish_id: ci for ci in items}
         existing_item = items_by_dish.get(request.dish_id)
-        profile = get_profile_for_user(db, user_id)
         state_changed = False
+
+        # Persist any stricter per-request dietary/allergen constraints monotonically.
+        if req_diet is not None or req_allergens:
+            new_diet = merge_strictest_diet(cart.active_diet, req_diet)
+            new_allergens = merge_allergens(list(cart.active_allergens or []), req_allergens)
+            if new_diet != cart.active_diet or set(new_allergens) != set(cart.active_allergens or []):
+                cart.active_diet = new_diet
+                cart.active_allergens = new_allergens
+                cart.updated_at = func.now()
+                invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now_utc)
+                constraints_tightened = True
+                db.flush()
 
         # Removal path (mode='set', quantity=0): bypasses closed/unavailable/safety checks
         # so users can always clean up stale or unsafe items.
@@ -591,7 +888,7 @@ def mutate_cart(
                     details={"dish_id": dish.id},
                 )
 
-            user_diet, user_allergens, _ = _effective_profile_safety(profile)
+            user_diet, user_allergens, _ = _effective_profile_safety(profile, cart)
             if not is_diet_compatible(dish.veg_type, dish.jain_friendly, user_diet):
                 raise CartServiceError(
                     "DIETARY_CONFLICT",
@@ -652,14 +949,14 @@ def mutate_cart(
                 state_changed = True
 
         if state_changed:
-            if not created_now:
+            if not (created_now or constraint_only):
                 cart.version = cart.version + 1
                 invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now_utc)
             cart.updated_at = func.now()
             db.flush()
 
         response = _build_cart_response(db, cart, items, profile, now_utc=now_utc)
-        return _persist_mutation_and_commit(
+        result = _persist_mutation_and_commit(
             db,
             cart_id=cart.id,
             mutation_id=request.mutation_id,
@@ -667,8 +964,20 @@ def mutate_cart(
             resulting_version=cart.version,
             response=response,
         )
+        if result.idempotent_replay:
+            if constraints_tightened:
+                record_session_safety_constraints(
+                    db, user_id, diet=req_diet, allergens=req_allergens
+                )
+            return _refresh_replay_safety_response(db, user_id, result)
+        return result
     except CartServiceError:
         db.rollback()
+        # Preserve newly declared safety constraints even when the dish mutation is rejected.
+        if constraints_tightened:
+            record_session_safety_constraints(
+                db, user_id, diet=req_diet, allergens=req_allergens
+            )
         raise
     except Exception:
         db.rollback()
@@ -692,9 +1001,12 @@ def clear_cart(
         replayed = _check_idempotency(db, cart.id, request.mutation_id, fingerprint)
         if replayed is not None:
             db.rollback()
-            return replayed
+            return _refresh_replay_safety_response(db, user_id, replayed)
 
-        logical_version = 0 if created_now else cart.version
+        constraint_only = _is_constraint_only_cart(
+            db, cart, created_now=created_now, items=items
+        )
+        logical_version = 0 if (created_now or constraint_only) else cart.version
         if request.expected_version is not None and request.expected_version != logical_version:
             raise CartServiceError(
                 "CART_VERSION_CONFLICT",
@@ -711,13 +1023,18 @@ def clear_cart(
             for ci in items:
                 db.delete(ci)
             cart.restaurant_id = None
-            if not created_now:
+            if not (created_now or constraint_only):
                 cart.version = cart.version + 1
                 invalidate_cart_previews_and_confirmations(db, cart.id)
             cart.updated_at = func.now()
             db.flush()
 
-        response = _empty_cart_response(cart_id=cart.id, version=cart.version)
+        response = _empty_cart_response(
+            cart_id=cart.id,
+            version=cart.version,
+            active_diet=cart.active_diet,
+            active_allergens=list(cart.active_allergens or []),
+        )
         return _persist_mutation_and_commit(
             db,
             cart_id=cart.id,

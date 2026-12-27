@@ -44,6 +44,8 @@ export type OrderErrorCode =
   | "ORDER_NOT_FOUND"
   | "ORDER_NOT_CANCELLABLE"
   | "INVALID_ORDER_TIMING"
+  | "DELIVERY_ADDRESS_REQUIRED"
+  | "HUMAN_APPROVAL_REQUIRED"
   | "FORBIDDEN";
 
 export interface OrderPreviewAcknowledgeRequest {
@@ -158,6 +160,8 @@ const ORDER_ERROR_CODES: ReadonlySet<string> = new Set<OrderErrorCode>([
   "ORDER_NOT_FOUND",
   "ORDER_NOT_CANCELLABLE",
   "INVALID_ORDER_TIMING",
+  "DELIVERY_ADDRESS_REQUIRED",
+  "HUMAN_APPROVAL_REQUIRED",
   "FORBIDDEN",
 ]);
 

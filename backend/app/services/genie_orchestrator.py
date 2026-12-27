@@ -14,7 +14,7 @@ from functools import partial
 from typing import Any, Literal
 
 import anyio
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.ai.provider import (
@@ -39,13 +39,16 @@ from app.db.conversation_primitives import (
     release_turn_lease,
     renew_turn_lease,
 )
-from app.services.cart_service import view_cart
+from app.db.models import ConversationMessage
+from app.services.cart_service import record_session_safety_constraints, view_cart
 from app.services.conversation_service import (
     build_system_prompt,
+    decode_tool_result_payload,
     encode_tool_result_payload,
     load_turn_trimmed_history,
 )
 from app.services.profile_service import get_profile_for_user
+from app.services.safety_service import extract_constraints_from_text
 
 MAX_TOOL_CALLS_PER_TURN = 12
 TOOL_TIMEOUT_SECONDS = 10.0
@@ -172,9 +175,20 @@ class GenieOrchestrator:
         self,
         conversation_id: uuid.UUID,
         user_id: uuid.UUID,
+        content: str = "",
     ) -> list[ProviderMessage]:
         db: Session = self._session_factory_provider()()
         try:
+            if content:
+                ext_diet, ext_allergens = extract_constraints_from_text(content)
+                if ext_diet is not None or ext_allergens:
+                    record_session_safety_constraints(
+                        db,
+                        user_id,
+                        diet=ext_diet,
+                        allergens=ext_allergens,
+                        conversation_id=conversation_id,
+                    )
             profile = get_profile_for_user(db, user_id)
             cart = view_cart(db, user_id)
             sys_prompt = build_system_prompt(profile, cart)
@@ -201,6 +215,50 @@ class GenieOrchestrator:
         db: Session = self._session_factory_provider()()
         try:
             return release_turn_lease(db, conversation_id, turn_id)
+        finally:
+            db.close()
+
+    def _inspect_prior_turn_tools(
+        self, conversation_id: uuid.UUID, turn_id: uuid.UUID
+    ) -> tuple[int, set[tuple[str, int, str]]]:
+        """Return ``(prior_tool_call_count, succeeded_add_to_cart_keys)`` for a recovered turn.
+
+        Prevents a recovered turn retry from reusing earlier ``mutation_id`` index
+        slots or silently repeating an already-committed ``add_to_cart(mode='add')``.
+        """
+        db: Session = self._session_factory_provider()()
+        try:
+            rows = list(
+                db.execute(
+                    select(ConversationMessage)
+                    .where(
+                        ConversationMessage.conversation_id == conversation_id,
+                        ConversationMessage.turn_id == turn_id,
+                        ConversationMessage.role.in_(("tool_call", "tool_result")),
+                    )
+                    .order_by(ConversationMessage.seq.asc())
+                )
+                .scalars()
+                .all()
+            )
+            calls_by_id: dict[str, dict[str, Any]] = {}
+            call_count = 0
+            completed_adds: set[tuple[str, int, str]] = set()
+            for row in rows:
+                if row.role == "tool_call" and row.tool_call_id:
+                    call_count += 1
+                    if row.tool_name == "add_to_cart" and isinstance(row.tool_payload, dict):
+                        calls_by_id[row.tool_call_id] = dict(row.tool_payload)
+                elif row.role == "tool_result" and row.tool_call_id in calls_by_id:
+                    _, is_err = decode_tool_result_payload(row.tool_payload)
+                    if not is_err:
+                        args = calls_by_id[row.tool_call_id]
+                        dish_id = str(args.get("dish_id", "")).strip()
+                        qty = args.get("quantity")
+                        mode = str(args.get("mode", "add")).strip().lower()
+                        if dish_id and isinstance(qty, int) and not isinstance(qty, bool) and mode == "add":
+                            completed_adds.add((dish_id, qty, mode))
+            return call_count, completed_adds
         finally:
             db.close()
 
@@ -306,9 +364,14 @@ class GenieOrchestrator:
             )
 
         total_tools_executed = 0
+        prior_completed_adds: set[tuple[str, int, str]] = set()
         try:
+            if acq.status == "recovered":
+                total_tools_executed, prior_completed_adds = await anyio.to_thread.run_sync(
+                    partial(self._inspect_prior_turn_tools, conversation_id, turn_id)
+                )
             messages = await anyio.to_thread.run_sync(
-                self._load_context, conversation_id, user_id
+                partial(self._load_context, conversation_id, user_id, content)
             )
             max_iters = self._settings.ai_max_tool_iterations
 
@@ -454,6 +517,7 @@ class GenieOrchestrator:
                         order=call_index,
                         raw_arguments=tc.raw_arguments,
                         completed=True,
+                        thought_signature=tc.thought_signature,
                     )
 
                     await anyio.to_thread.run_sync(
@@ -477,33 +541,61 @@ class GenieOrchestrator:
                         )
                     )
 
-                    try:
-                        async with asyncio.timeout(self._tool_timeout_seconds):
-                            tool_res = await anyio.to_thread.run_sync(
-                                partial(
-                                    self._run_tool_sync,
-                                    user_id=user_id,
-                                    conversation_id=conversation_id,
-                                    turn_id=turn_id,
-                                    tool_call_index=call_index,
-                                    tool_call=scoped_tc,
-                                    client_turn_id=client_turn_id,
-                                )
-                            )
-                    except TimeoutError:
+                    dup_add_key: tuple[str, int, str] | None = None
+                    if scoped_tc.name == "add_to_cart":
+                        raw_dish = str(scoped_tc.arguments.get("dish_id", "")).strip()
+                        raw_qty = scoped_tc.arguments.get("quantity")
+                        raw_mode = str(scoped_tc.arguments.get("mode", "add")).strip().lower()
+                        if raw_dish and isinstance(raw_qty, int) and not isinstance(raw_qty, bool) and raw_mode == "add":
+                            dup_add_key = (raw_dish, raw_qty, raw_mode)
+
+                    if dup_add_key is not None and dup_add_key in prior_completed_adds:
                         from app.ai.tool_registry import ToolExecutionResult
 
                         tool_res = ToolExecutionResult(
                             tool_call_id=scoped_tc.id,
                             tool_name=scoped_tc.name,
                             payload={
-                                "code": "TOOL_TIMEOUT",
-                                "message": f"Tool '{scoped_tc.name}' timed out.",
-                                "details": {},
+                                "code": "DUPLICATE_MUTATION_BLOCKED",
+                                "message": (
+                                    "This add_to_cart mutation already succeeded earlier in this turn. "
+                                    "Check view_cart before modifying quantities."
+                                ),
+                                "details": {"dish_id": dup_add_key[0], "quantity": dup_add_key[1]},
                             },
                             is_error=True,
-                            error_code="TOOL_TIMEOUT",
+                            error_code="DUPLICATE_MUTATION_BLOCKED",
                         )
+                    else:
+                        try:
+                            async with asyncio.timeout(self._tool_timeout_seconds):
+                                tool_res = await anyio.to_thread.run_sync(
+                                    partial(
+                                        self._run_tool_sync,
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        turn_id=turn_id,
+                                        tool_call_index=call_index,
+                                        tool_call=scoped_tc,
+                                        client_turn_id=client_turn_id,
+                                    )
+                                )
+                        except TimeoutError:
+                            from app.ai.tool_registry import ToolExecutionResult
+
+                            tool_res = ToolExecutionResult(
+                                tool_call_id=scoped_tc.id,
+                                tool_name=scoped_tc.name,
+                                payload={
+                                    "code": "TOOL_TIMEOUT",
+                                    "message": f"Tool '{scoped_tc.name}' timed out.",
+                                    "details": {},
+                                },
+                                is_error=True,
+                                error_code="TOOL_TIMEOUT",
+                            )
+                        if dup_add_key is not None and not tool_res.is_error:
+                            prior_completed_adds.add(dup_add_key)
 
                     await anyio.to_thread.run_sync(
                         partial(

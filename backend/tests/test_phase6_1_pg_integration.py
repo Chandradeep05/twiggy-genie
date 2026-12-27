@@ -48,6 +48,7 @@ def pg61_engine():
     _run_alembic("0005_phase6_conversations", "upgrade", url)
     _run_alembic("0004_phase4_retention", "downgrade", url)
     _run_alembic("0005_phase6_conversations", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
 
     engine = create_engine(
         url,

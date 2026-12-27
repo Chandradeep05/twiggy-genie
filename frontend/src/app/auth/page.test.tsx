@@ -6,6 +6,7 @@ import AuthPage from "./page";
 const replaceMock = vi.fn();
 const signInMock = vi.fn();
 const signUpMock = vi.fn();
+let currentSearchParams = new URLSearchParams();
 let authState = {
   user: null as { id: string; email: string } | null,
   session: null,
@@ -19,7 +20,7 @@ let authState = {
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: replaceMock }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => currentSearchParams,
 }));
 
 vi.mock("@/contexts/AuthContext", () => ({
@@ -29,6 +30,7 @@ vi.mock("@/contexts/AuthContext", () => ({
 describe("AuthPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    currentSearchParams = new URLSearchParams();
     authState = { ...authState, user: null, isLoading: false, configError: null };
   });
 
@@ -73,5 +75,13 @@ describe("AuthPage", () => {
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrongpass" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
     expect(await screen.findByText("Invalid login credentials")).toBeInTheDocument();
+  });
+
+  it("displays an error alert when redirected with reason=confirmation_failed", () => {
+    currentSearchParams = new URLSearchParams("reason=confirmation_failed");
+    render(<AuthPage />);
+    expect(
+      screen.getByText(/email confirmation failed or the link has expired/i)
+    ).toBeInTheDocument();
   });
 });

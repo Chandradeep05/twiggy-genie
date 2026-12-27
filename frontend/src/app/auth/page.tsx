@@ -36,7 +36,9 @@ function AuthPageContent() {
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const sessionExpired = searchParams.get("reason") === "session_expired";
+  const reason = searchParams.get("reason");
+  const sessionExpired = reason === "session_expired";
+  const confirmationFailed = reason === "confirmation_failed";
 
   useEffect(() => {
     if (!isLoading && user) {
@@ -131,6 +133,11 @@ function AuthPageContent() {
           {sessionExpired && !submitError && (
             <BannerAlert tone="warning">
               Your session expired. Please sign in again to continue.
+            </BannerAlert>
+          )}
+          {confirmationFailed && !submitError && !infoMessage && (
+            <BannerAlert tone="error">
+              Email confirmation failed or the link has expired. Please sign in or try again.
             </BannerAlert>
           )}
           {submitError && <BannerAlert tone="error">{submitError}</BannerAlert>}

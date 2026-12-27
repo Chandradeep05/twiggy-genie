@@ -434,4 +434,22 @@ describe("OrderPreviewDrawer & OrderPreviewContext", () => {
       resolveConfirm(makeOrder());
     });
   });
+
+  it("disables confirmation when delivery address is missing (P0-3)", async () => {
+    getProfileMock.mockResolvedValue({ delivery_address: null, city: "Bengaluru" });
+    previewOrderMock.mockResolvedValue(makePreview());
+
+    render(
+      <OrderPreviewProvider>
+        <Harness />
+      </OrderPreviewProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Preview" }));
+    expect(await screen.findByText("Spice Route")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Delivery address required before placing an order/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirm & Place Order" })).toBeDisabled();
+  });
 });

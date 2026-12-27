@@ -50,6 +50,10 @@ class GroqProvider:
         self._timeout = settings.ai_request_timeout_seconds
         self._client = client
 
+    @property
+    def timeout_seconds(self) -> int:
+        return self._timeout
+
     def readiness(self) -> ProviderReadiness:
         if not self._settings.is_provider_configured("groq"):
             return "not_configured"

@@ -74,7 +74,7 @@ def pg63_engine():
     url = _get_test_db_url()
     assert url is not None
     _assert_isolated_test_database(url)
-    _run_alembic("0005_phase6_conversations", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
     engine = create_engine(
         url, pool_pre_ping=True, pool_size=10, max_overflow=10, connect_args={"prepare_threshold": None}
     )
@@ -102,7 +102,15 @@ def _seed_user_and_catalog(factory) -> tuple[uuid.UUID, uuid.UUID]:
     uid = uuid.uuid4()
     with factory() as db:
         db.add(User(id=uid, email=f"{uid}@example.com", auth_provider="supabase", is_eval=False))
-        db.add(Profile(user_id=uid, diet="veg", allergens=[], city="Bengaluru"))
+        db.add(
+            Profile(
+                user_id=uid,
+                diet="veg",
+                allergens=[],
+                city="Bengaluru",
+                delivery_address="42 MG Road, Bengaluru",
+            )
+        )
         if db.get(Restaurant, "R001") is None:
             db.add(
                 Restaurant(
@@ -482,10 +490,22 @@ def test_pg63_remaining_four_tools_via_execute_genie_tool(pg63_factory):
             arguments={},
         )
         assert p_res.is_error is False
-        conf_id = uuid.UUID(p_res.payload["confirmation_id"])
+        # AI chat preview MUST stay pending with confirmation_id=None for real users (P0-3).
+        assert p_res.payload["confirmation_id"] is None
+        assert p_res.payload["approval_channel"] == "pending"
 
-        # Place order via authoritative backend service (NOT LLM tool!)
-        order = place_order(db, uid, OrderPlaceRequest(confirmation_id=conf_id))
+        # Place order via authenticated web_human preview + authoritative backend service (NOT LLM tool!)
+        from app.services.order_service import preview_order as web_preview_order
+
+        web_prev = web_preview_order(db, uid, is_eval=False, approval_channel="web_human")
+        assert web_prev.confirmation_id is not None
+        order = place_order(
+            db,
+            uid,
+            OrderPlaceRequest(confirmation_id=web_prev.confirmation_id),
+            is_eval=False,
+            caller_channel="web_human",
+        )
         oid_str = str(order.id)
 
         # track_order (single & list)

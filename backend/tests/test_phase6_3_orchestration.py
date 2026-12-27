@@ -204,3 +204,333 @@ def test_explicit_error_marker_roundtrip_and_legacy_compatibility():
     assert pmsgs[1].tool_result is not None
     assert pmsgs[1].tool_result.is_error is True
     assert "__twiggy_is_error__" not in pmsgs[1].tool_result.payload
+
+
+def test_normalize_dish_query_and_search_tool_ignores_generic_meal_words(monkeypatch):
+    import app.ai.tool_registry as tr_mod
+
+    for generic in ("dinner", "Lunch", "BREAKFAST", "brunch", "meal", "meals", "food", "snack", "   "):
+        assert tr_mod.normalize_dish_query(generic) is None
+    for specific in ("chicken biryani", "prawn curry", "Masala Dosa", "paneer tikka"):
+        assert tr_mod.normalize_dish_query(specific) == specific
+
+    # Keep extra="forbid" intact on internal Pydantic schema
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        tr_mod._SearchRestaurantsArgs.model_validate({"unknown_extra": 1})
+
+    captured_query = {}
+
+    def _fake_record(db, user_id, **kwargs):
+        return kwargs.get("diet"), list(kwargs.get("allergens") or [])
+
+    def _fake_profile(db, user_id):
+        return None
+
+    def _fake_search(db, q, **kwargs):
+        captured_query["dish_query"] = q.dish_query
+        captured_query["diet"] = q.diet
+        captured_query["allergens"] = q.allergens
+        captured_query["max_price_paise"] = q.max_price_paise
+
+        class _Resp:
+            def model_dump(self, mode="json"):
+                return {"items": []}
+
+        return _Resp()
+
+    monkeypatch.setattr(tr_mod, "record_session_safety_constraints", _fake_record)
+    monkeypatch.setattr(tr_mod, "get_profile_for_user", _fake_profile)
+    monkeypatch.setattr(tr_mod, "catalog_search_restaurants", _fake_search)
+
+    res = execute_genie_tool(
+        None,  # type: ignore[arg-type]
+        user_id=uuid.uuid4(),
+        conversation_id=uuid.uuid4(),
+        turn_id=uuid.uuid4(),
+        tool_call_index=0,
+        tool_call_id="tc_dinner",
+        tool_name="search_restaurants",
+        arguments={
+            "city": "Bengaluru",
+            "diet": "veg",
+            "allergens": ["dairy"],
+            "dish_query": "dinner",
+            "max_price_paise": 35000,
+        },
+    )
+    assert res.is_error is False
+    assert captured_query["dish_query"] is None
+    assert captured_query["diet"] == "veg"
+    assert captured_query["allergens"] == ["dairy"]
+    assert captured_query["max_price_paise"] == 35000
+
+
+def test_system_prompt_warns_against_duplicate_cart_mutation_after_recovery():
+    empty_cart = CartResponse(
+        cart_id=None,
+        version=0,
+        restaurant=None,
+        items=[],
+        subtotal_paise=0,
+        delivery_fee_paise=0,
+        platform_fee_paise=0,
+        gst_paise=0,
+        total_paise=0,
+        cross_contamination_warning=False,
+        warnings=[],
+    )
+    prompt = build_system_prompt(None, empty_cart)
+    assert "Never repeat an add_to_cart mutation" in prompt
+
+
+def test_recovered_turn_blocks_duplicate_add_to_cart_and_advances_call_index():
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.ai.provider import (
+        AssistantDeltaEvent,
+        CanonicalToolCall,
+        ProviderCompleteEvent,
+        ToolCallCompleteEvent,
+    )
+    from app.config import Settings
+    from app.services.genie_orchestrator import GenieOrchestrator
+
+    class _RetryingProvider:
+        name = "gemini"
+        model = "gemini-helium"
+
+        def __init__(self):
+            self.step = 0
+
+        def readiness(self):
+            return "configured_unverified"
+
+        async def stream_turn(self, messages, tools, *, turn_seq=1, temperature=0.0):
+            self.step += 1
+            if self.step == 1:
+                # Model mistakenly tries to repeat already-succeeded add_to_cart
+                yield ToolCallCompleteEvent(
+                    "gemini",
+                    CanonicalToolCall(
+                        id="tc_dup",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1678", "quantity": 2},
+                        order=0,
+                    ),
+                )
+            else:
+                yield AssistantDeltaEvent("gemini", "Already in cart.")
+            yield ProviderCompleteEvent("gemini", "gemini-helium")
+
+    tool_exec_calls = []
+
+    class _RecoveryTestOrchestrator(GenieOrchestrator):
+        def _acquire(self, conversation_id, user_id, turn_id, content, client_turn_id):
+            return SimpleNamespace(
+                status="recovered",
+                turn_id=turn_id,
+                user_message=SimpleNamespace(id=uuid.uuid4(), seq=1),
+                replay_assistant_message=None,
+            )
+
+        def _inspect_prior_turn_tools(self, conversation_id, turn_id):
+            # Prior turn already executed search (0) and add_to_cart D1678 qty=2 (1)
+            return 2, {("D1678", 2, "add")}
+
+        def _load_context(self, conversation_id, user_id, content=""):
+            return []
+
+        def _renew(self, conversation_id, turn_id):
+            return True
+
+        def _append_msg(self, conversation_id, turn_id, **kwargs):
+            return SimpleNamespace(id=uuid.uuid4())
+
+        def _release(self, conversation_id, turn_id):
+            return True
+
+        def _run_tool_sync(self, **kwargs):
+            tool_exec_calls.append(kwargs)
+            raise AssertionError("Duplicate add_to_cart must NOT reach cart_service!")
+
+    orch = _RecoveryTestOrchestrator(
+        provider=_RetryingProvider(),
+        session_factory_provider=lambda: None,
+        settings=Settings(_env_file=None, ai_max_tool_iterations=3),
+    )
+    out = asyncio.run(
+        orch.run_turn(
+            conversation_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            content="chicken biryani for two",
+            client_turn_id="turn-retry-1",
+        )
+    )
+    assert out.status == "completed"
+    assert tool_exec_calls == []
+    assert out.tool_calls_executed == 3  # started at 2 (past prior 2 calls), incremented to 3
+    blocked_events = [
+        ev for ev in out.events if getattr(ev, "error_code", None) == "DUPLICATE_MUTATION_BLOCKED"
+    ]
+    assert len(blocked_events) == 1
+
+
+def test_system_prompt_inr_paise_cuisine_and_allergy_wording_guidance():
+    empty_cart = CartResponse(
+        cart_id=None,
+        version=0,
+        restaurant=None,
+        items=[],
+        subtotal_paise=0,
+        delivery_fee_paise=0,
+        platform_fee_paise=0,
+        gst_paise=0,
+        total_paise=0,
+        cross_contamination_warning=False,
+        warnings=[],
+    )
+    prompt = build_system_prompt(None, empty_cart)
+    # 1A: INR-to-paise explicit rule and concrete examples
+    assert "multiplying by 100" in prompt
+    assert "30000" in prompt
+    assert "35000" in prompt
+    assert "15000" in prompt
+    assert "Do NOT multiply values already given in paise" in prompt
+    assert "NEVER ask the user to confirm" in prompt
+    # 1B: Canonical cuisines and non-dish exclusions
+    for cuisine in (
+        "South Indian",
+        "North Indian",
+        "Chinese",
+        "Biryani",
+        "Street Food",
+        "Healthy",
+        "Seafood",
+        "Desserts",
+    ):
+        assert cuisine in prompt
+    assert "cuisine='Desserts'" in prompt
+    # 1C: Allergen/dietary safety wording rules
+    assert "incomplete or unverified" in prompt
+    assert "empty allergens list" in prompt
+    assert "NEVER suggest removing, relaxing, or bypassing" in prompt
+    assert "non-safety filters" in prompt
+
+
+def test_normalize_search_filters_adjectives_desserts_and_schema_descriptions(monkeypatch):
+    import app.ai.tool_registry as tr_mod
+    from pydantic import ValidationError
+    import pytest
+
+    # Non-dish adjectives strip to None when alone, but meaningful multi-word queries stay intact
+    for adj in (
+        "light",
+        "heavy",
+        "spicy",
+        "mild",
+        "healthy",
+        "fresh",
+        "quick",
+        "cheap",
+        "tasty",
+        "nice",
+        "good",
+        "something",
+    ):
+        assert tr_mod.normalize_dish_query(adj) is None
+        assert tr_mod.normalize_dish_query(adj.upper()) is None
+    for phrase in ("spicy paneer", "chicken biryani", "prawn curry", "fried rice"):
+        assert tr_mod.normalize_dish_query(phrase) == phrase
+
+    # Dessert/sweet category routing
+    for alias in ("dessert", "Desserts", "sweet", "sweets"):
+        assert tr_mod.normalize_search_filters(None, alias) == ("Desserts", None)
+        assert tr_mod.normalize_search_filters("North Indian", alias) == ("North Indian", None)
+    assert tr_mod.normalize_search_filters("Chinese", "fried rice") == ("Chinese", "fried rice")
+
+    # Search schema descriptions cover paise & canonical cuisines
+    search_schema = next(s for s in GENIE_TOOL_SCHEMAS if s.name == "search_restaurants")
+    props = search_schema.parameters["properties"]
+    assert "30000" in props["max_price_paise"]["description"]
+    assert "35000" in props["max_price_paise"]["description"]
+    assert "15000" in props["max_price_paise"]["description"]
+    assert "1 INR = 100 paise" in props["min_price_paise"]["description"]
+    assert "Desserts" in props["cuisine"]["description"]
+    assert "South Indian" in props["cuisine"]["description"]
+
+    # Zero, missing, negative price validation preserved
+    with pytest.raises(ValidationError):
+        tr_mod._SearchRestaurantsArgs.model_validate({"max_price_paise": -1})
+    with pytest.raises(ValidationError):
+        tr_mod._SearchRestaurantsArgs.model_validate({"max_price_paise": "abc"})
+    zero_ok = tr_mod._SearchRestaurantsArgs.model_validate({"max_price_paise": 0})
+    assert zero_ok.max_price_paise == 0
+
+    captured: list[tuple[str | None, str | None, int | None]] = []
+
+    def _fake_record(db, user_id, **kwargs):
+        return kwargs.get("diet"), list(kwargs.get("allergens") or [])
+
+    def _fake_search(db, q, **kwargs):
+        captured.append((q.cuisine, q.dish_query, q.max_price_paise))
+
+        class _Resp:
+            def model_dump(self, mode="json"):
+                return {"items": []}
+
+        return _Resp()
+
+    monkeypatch.setattr(tr_mod, "record_session_safety_constraints", _fake_record)
+    monkeypatch.setattr(tr_mod, "get_profile_for_user", lambda db, uid: None)
+    monkeypatch.setattr(tr_mod, "catalog_search_restaurants", _fake_search)
+
+    uid, cid, tid = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    # light -> None; dessert -> cuisine='Desserts'; explicit paise preserved as 15000
+    for idx, args in enumerate(
+        (
+            {"city": "Mumbai", "diet": "jain", "dish_query": "light"},
+            {"city": "Mumbai", "dish_query": "dessert", "max_price_paise": 15000},
+            {"city": "Pune", "cuisine": "North Indian", "dish_query": "dessert"},
+            {"city": "Bengaluru", "dish_query": "spicy paneer", "max_price_paise": 30000},
+        )
+    ):
+        res = execute_genie_tool(
+            None,  # type: ignore[arg-type]
+            user_id=uid,
+            conversation_id=cid,
+            turn_id=tid,
+            tool_call_index=idx,
+            tool_call_id=f"tc_norm_{idx}",
+            tool_name="search_restaurants",
+            arguments=args,
+        )
+        assert res.is_error is False
+
+    assert captured == [
+        (None, None, None),
+        ("Desserts", None, 15000),
+        ("North Indian", None, None),
+        (None, "spicy paneer", 30000),
+    ]
+
+
+def test_rows_to_provider_messages_skips_unpaired_interrupted_tool_call():
+    from app.ai.provider import validate_message_tool_pairing
+
+    cid, t_ok, t_broken = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    rows = [
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_ok, seq=1, role="user", content="cart?"),
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_ok, seq=2, role="tool_call", tool_name="view_cart", tool_call_id="tc_ok", tool_payload={}),
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_ok, seq=3, role="tool_result", tool_name="view_cart", tool_call_id="tc_ok", tool_payload=encode_tool_result_payload({"items": []}, is_error=False)),
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_ok, seq=4, role="assistant", content="Empty."),
+        # Interrupted turn persisted tool_call without tool_result
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_broken, seq=5, role="user", content="biryani"),
+        ConversationMessage(id=uuid.uuid4(), conversation_id=cid, turn_id=t_broken, seq=6, role="tool_call", tool_name="search_restaurants", tool_call_id="tc_orphan", tool_payload={"city": "Delhi"}),
+    ]
+    pmsgs = rows_to_provider_messages(rows)
+    validate_message_tool_pairing(pmsgs)
+    assert [m.role for m in pmsgs] == ["user", "tool_call", "tool_result", "assistant", "user"]

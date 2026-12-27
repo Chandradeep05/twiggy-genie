@@ -129,7 +129,7 @@ def pg64_engine():
     if not url:
         pytest.skip("BLOCKED: TEST_DATABASE_URL not configured.")
     _assert_isolated_test_database(url)
-    _run_alembic("0005_phase6_conversations", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
     engine = create_engine(
         url, pool_pre_ping=True, pool_size=10, max_overflow=10, connect_args={"prepare_threshold": None}
     )
@@ -154,8 +154,24 @@ def pg64_env(pg64_engine):
     with factory() as db:
         db.add(User(id=u1, email=f"{u1}@example.com", auth_provider="supabase", is_eval=False))
         db.add(User(id=u2, email=f"{u2}@example.com", auth_provider="supabase", is_eval=False))
-        db.add(Profile(user_id=u1, diet="veg", allergens=[], city="Bengaluru"))
-        db.add(Profile(user_id=u2, diet="veg", allergens=[], city="Bengaluru"))
+        db.add(
+            Profile(
+                user_id=u1,
+                diet="veg",
+                allergens=[],
+                city="Bengaluru",
+                delivery_address="42 MG Road, Bengaluru",
+            )
+        )
+        db.add(
+            Profile(
+                user_id=u2,
+                diet="veg",
+                allergens=[],
+                city="Bengaluru",
+                delivery_address="99 Residency Road, Bengaluru",
+            )
+        )
         db.add(
             Restaurant(
                 id="R001",

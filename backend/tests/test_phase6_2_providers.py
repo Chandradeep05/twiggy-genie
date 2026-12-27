@@ -40,12 +40,12 @@ SEARCH_TOOL = ToolSchema(
 
 
 def _both_settings(**overrides) -> Settings:
+    overrides.setdefault("ai_request_timeout_seconds", 5)
     return Settings(
         gemini_api_key="fake-gemini-key",
         gemini_model="gemini-helium",
         groq_api_key="fake-groq-key",
         groq_model="openai/gpt-oss-120b",
-        ai_request_timeout_seconds=5,
         **overrides,
     )
 
@@ -476,3 +476,485 @@ def test_gemini_groups_consecutive_tool_results_without_merging_user_messages():
         {"n": 3},
     ]
     assert contents[3].role == "user" and contents[3].parts[0].text == "Follow-up user message"
+
+
+# ---------------------------------------------------------------------------
+# WP-D2-R5 tests: v1beta endpoint, serialized wire JSON, HTTP 400 & fallback
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_v1beta_endpoint_and_serialized_tool_schemas_via_mock_transport():
+    import json
+
+    import httpx
+    from google import genai
+    from google.genai import types as gt
+
+    from app.ai.gemini_provider import GEMINI_API_VERSION, sanitize_schema_for_gemini
+    from app.ai.tool_registry import GENIE_TOOL_SCHEMAS
+
+    assert GEMINI_API_VERSION == "v1beta"
+
+    captured: dict = {}
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        sse = (
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},'
+            '"finishReason":"STOP"}]}\n\n'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    async def _run():
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        try:
+            sdk_client = genai.Client(
+                api_key="DUMMY_NOT_USED",
+                http_options=gt.HttpOptions(
+                    api_version=GEMINI_API_VERSION,
+                    httpx_async_client=http_client,
+                ),
+            )
+            provider = GeminiProvider(_both_settings(), client=sdk_client)
+            events = await _collect(
+                provider.stream_turn(
+                    [
+                        ProviderMessage(role="system", content="You are Genie."),
+                        ProviderMessage(role="user", content="Find veg food"),
+                    ],
+                    GENIE_TOOL_SCHEMAS,
+                )
+            )
+            return events
+        finally:
+            await http_client.aclose()
+
+    events = asyncio.run(_run())
+    assert isinstance(events[-1], ProviderCompleteEvent)
+    assert captured["method"] == "POST"
+    assert (
+        captured["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:streamGenerateContent?alt=sse"
+    )
+    assert "systemInstruction" in captured["body"]
+    decls = captured["body"]["tools"][0]["functionDeclarations"]
+    assert len(decls) == 7
+    assert [d["name"] for d in decls] == [t.name for t in GENIE_TOOL_SCHEMAS]
+
+    # Inspect actual serialized wire JSON for forbidden snake_case/unsupported fields
+    wire_tools_str = json.dumps(decls)
+    for forbidden in (
+        '"any_of"',
+        '"anyOf"',
+        '"additional_properties"',
+        '"additionalProperties"',
+        '"max_length"',
+        '"min_length"',
+        '"max_items"',
+        '"min_items"',
+        '"NULL"',
+        '"null"',
+        '"$defs"',
+        '"$ref"',
+    ):
+        assert forbidden not in wire_tools_str, f"Unsupported schema key/value found: {forbidden}"
+
+    by_name = {d["name"]: d for d in decls}
+    assert by_name["search_restaurants"]["parameters"]["properties"]["city"]["nullable"] is True
+    assert by_name["search_restaurants"]["parameters"]["properties"]["city"]["maxLength"] == 100
+    assert by_name["get_menu"]["parameters"]["required"] == ["restaurant_id"]
+    assert by_name["add_to_cart"]["parameters"]["required"] == ["dish_id", "quantity"]
+    assert by_name["cancel_order"]["parameters"]["required"] == ["order_id"]
+    assert by_name["view_cart"]["parameters"] == {"type": "OBJECT"}
+    assert "dish name" in by_name["search_restaurants"]["parameters"]["properties"]["dish_query"]["description"].lower()
+
+    # Nested object + $defs/$ref + description + numeric bounds preserved
+    nested_raw = {
+        "$defs": {
+            "PriceFilter": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "min_val": {"type": "integer", "minimum": 0},
+                    "label": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                },
+                "required": ["min_val"],
+            }
+        },
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "filter": {"$ref": "#/$defs/PriceFilter"},
+            "tags": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+        },
+    }
+    sanitized = sanitize_schema_for_gemini(nested_raw)
+    assert sanitized["properties"]["filter"]["type"] == "OBJECT"
+    assert sanitized["properties"]["filter"]["required"] == ["min_val"]
+    assert sanitized["properties"]["filter"]["properties"]["label"]["nullable"] is True
+    assert sanitized["properties"]["filter"]["properties"]["label"]["minLength"] == 1
+    assert sanitized["properties"]["tags"]["maxItems"] == 5
+    assert "additionalProperties" not in sanitized
+
+
+def test_gemini_default_client_uses_v1beta_and_explicit_single_attempt_retry():
+    from google.genai import types as gt
+
+    provider = GeminiProvider(_both_settings())
+    client = provider._get_client()
+    http_opts = client._api_client._http_options
+    assert http_opts.api_version == "v1beta"
+    assert http_opts.retry_options == gt.HttpRetryOptions(attempts=1)
+    assert client._api_client._async_retry.stop.max_attempt_number == 1
+    assert provider.model == "gemini-helium"
+    assert provider.timeout_seconds == 5
+
+
+def test_gemini_sdk_503_makes_single_wire_request_without_hidden_retries():
+    import httpx
+    from google import genai
+    from google.genai import types as gt
+
+    wire_calls = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wire_calls
+        wire_calls += 1
+        return httpx.Response(
+            503,
+            json={"error": {"code": 503, "message": "Service unavailable", "status": "UNAVAILABLE"}},
+        )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as async_http:
+            base_opts = GeminiProvider.build_client_http_options()
+            client = genai.Client(
+                api_key="AIzaSyFakeKeyForMockTransportOnly123456",
+                http_options=gt.HttpOptions(
+                    api_version=base_opts.api_version,
+                    retry_options=base_opts.retry_options,
+                    httpx_async_client=async_http,
+                ),
+            )
+            provider = GeminiProvider(_both_settings(), client=client)
+            fb = _StubProvider(
+                "groq",
+                [AssistantDeltaEvent("groq", "recovered"), ProviderCompleteEvent("groq", "groq-model")],
+            )
+            recorded = []
+            events = await _collect(
+                FallbackAIProvider(provider, fb, on_telemetry=recorded.append).stream_turn(
+                    [ProviderMessage(role="user", content="hi")], [SEARCH_TOOL], turn_seq=1
+                )
+            )
+            return events, recorded, fb.calls
+
+    events, recorded, fb_calls = asyncio.run(_run())
+    assert wire_calls == 1
+    assert fb_calls == 1
+    assert any(isinstance(e, AssistantDeltaEvent) and e.delta == "recovered" for e in events)
+    assert len(recorded) == 2
+    assert recorded[0].outcome == "fallback_triggered"
+    assert recorded[0].error_code == "PROVIDER_UNAVAILABLE"
+    assert recorded[0].http_status == 503
+    assert recorded[0].failure_phase == "before_first_chunk"
+    assert recorded[0].chunks_received == 0
+    assert recorded[0].first_chunk_ms is None
+    assert recorded[0].timeout_seconds == 5
+
+
+def test_http_400_classification_sanitization_and_no_fallback():
+    import httpx
+
+    class _Gemini400Error(Exception):
+        def __init__(self, code, status, message):
+            super().__init__(message)
+            self.code = code
+            self.status = status
+            self.message = message
+
+    long_secret = (
+        "Unknown name 'bad_field' with key=AIzaSyDummyKey1234567890123456789012345 "
+        "and Bearer secret_tok_abc123 " + ("x" * 260)
+    )
+    err400 = _Gemini400Error(400, "INVALID_ARGUMENT", long_secret)
+    pe = classify_provider_exception("gemini", err400)
+    assert pe.code == "PROVIDER_PROTOCOL_ERROR"
+    assert pe.retryable is False
+    assert pe.http_status == 400
+    assert "INVALID_ARGUMENT" in pe.message
+    assert "AIzaSyDummyKey" not in pe.message
+    assert "secret_tok_abc123" not in pe.message
+    assert len(pe.message) < 260
+
+    # HTTP 400 MUST NOT trigger Groq fallback
+    p400 = _StubProvider(
+        "gemini",
+        [ProviderErrorEvent("gemini", pe.code, pe.message, pe.retryable, pe.http_status)],
+    )
+    fb = _StubProvider("groq", [AssistantDeltaEvent("groq", "should not run")])
+    evs = asyncio.run(_collect(FallbackAIProvider(p400, fb).stream_turn([], [])))
+    assert fb.calls == 0
+    assert isinstance(evs[-1], ProviderErrorEvent)
+    assert evs[-1].code == "PROVIDER_PROTOCOL_ERROR"
+    assert evs[-1].retryable is False
+    assert evs[-1].http_status == 400
+
+    # 429, 500, 503, connection failure, timeout remain retryable / properly classified
+    class _StatusErr(Exception):
+        def __init__(self, code):
+            self.status_code = code
+
+    for exc, exp_code, exp_retry in (
+        (_StatusErr(429), "PROVIDER_RATE_LIMITED", True),
+        (_StatusErr(500), "PROVIDER_UNAVAILABLE", True),
+        (_StatusErr(503), "PROVIDER_UNAVAILABLE", True),
+        (httpx.ConnectError("connection refused"), "PROVIDER_UNAVAILABLE", True),
+        (TimeoutError(), "PROVIDER_TIMEOUT", True),
+    ):
+        res = classify_provider_exception("gemini", exc)
+        assert res.code == exp_code
+        assert res.retryable is exp_retry
+
+
+def test_gemini_thought_signature_roundtrip_and_cross_model_sentinel():
+    # Signed tool call echoes exact thought_signature bytes
+    real_sig = b"\x01\x02\x03signed-bytes"
+    signed_tc = CanonicalToolCall(
+        id="tc_1_0",
+        name="search_restaurants",
+        arguments={"city": "Bengaluru"},
+        order=0,
+        thought_signature=real_sig,
+    )
+    _, contents_signed = GeminiProvider.build_request_contents(
+        [
+            ProviderMessage(role="user", content="hi"),
+            ProviderMessage(role="tool_call", tool_calls=(signed_tc,)),
+            ProviderMessage(
+                role="tool_result",
+                tool_result=ToolResultMessage("tc_1_0", "search_restaurants", {"items": []}),
+            ),
+        ]
+    )
+    assert contents_signed[1].parts[0].thought_signature == real_sig
+
+    # Unsigned historical/cross-model tool call attaches documented sentinel on first part only
+    unsigned_0 = CanonicalToolCall(id="tc_1_0", name="search_restaurants", arguments={}, order=0)
+    unsigned_1 = CanonicalToolCall(id="tc_1_1", name="view_cart", arguments={}, order=1)
+    _, contents_unsigned = GeminiProvider.build_request_contents(
+        [
+            ProviderMessage(role="user", content="hi"),
+            ProviderMessage(role="tool_call", tool_calls=(unsigned_0, unsigned_1)),
+            ProviderMessage(
+                role="tool_result",
+                tool_result=ToolResultMessage("tc_1_0", "search_restaurants", {"items": []}),
+            ),
+            ProviderMessage(
+                role="tool_result",
+                tool_result=ToolResultMessage("tc_1_1", "view_cart", {"items": []}),
+            ),
+        ]
+    )
+    assert contents_unsigned[1].parts[0].thought_signature == b"skip_thought_signature_validator"
+    assert contents_unsigned[1].parts[1].thought_signature is None
+
+    # Incoming chunk preserves part.thought_signature onto CanonicalToolCall
+    chunks = [
+        SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    finish_reason="STOP",
+                    content=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(
+                                function_call=SimpleNamespace(name="view_cart", args={}),
+                                thought_signature=real_sig,
+                                text=None,
+                            )
+                        ]
+                    ),
+                )
+            ],
+            usage_metadata=None,
+        )
+    ]
+    provider = GeminiProvider(_both_settings(), client=_FakeGeminiClient(chunks=chunks))
+    evs = asyncio.run(_collect(provider.stream_turn([ProviderMessage(role="user", content="cart")], [])))
+    tcs = [e.tool_call for e in evs if isinstance(e, ToolCallCompleteEvent)]
+    assert len(tcs) == 1 and tcs[0].thought_signature == real_sig
+
+
+def test_timing_observability_timeout_before_first_chunk_and_fallback():
+    from dataclasses import asdict
+
+    from app.ai.provider import ProviderAttemptTelemetry
+
+    class _SlowBeforeFirstChunkClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(models=SimpleNamespace(generate_content_stream=self._gen))
+
+        async def _gen(self, **kwargs):
+            async def _hang():
+                await asyncio.sleep(2.0)
+                yield SimpleNamespace(candidates=[], usage_metadata=None)  # pragma: no cover
+
+            return _hang()
+
+    settings = _both_settings(ai_request_timeout_seconds=1)
+    gemini = GeminiProvider(settings, client=_SlowBeforeFirstChunkClient())
+    groq = _StubProvider(
+        "groq",
+        [
+            AssistantDeltaEvent("groq", "hello "),
+            AssistantDeltaEvent("groq", "world"),
+            ProviderCompleteEvent("groq", "groq-model"),
+        ],
+    )
+    groq.timeout_seconds = settings.ai_request_timeout_seconds
+    recorded: list[ProviderAttemptTelemetry] = []
+    wrapped = FallbackAIProvider(gemini, groq, on_telemetry=recorded.append)
+
+    msgs = [
+        ProviderMessage(role="system", content="SECRET_SYSTEM_PROMPT_DO_NOT_LOG"),
+        ProviderMessage(role="user", content="SECRET_USER_PROMPT_ADDRESS_123_MAIN_ST"),
+    ]
+    events = asyncio.run(_collect(wrapped.stream_turn(msgs, [SEARCH_TOOL], turn_seq=1)))
+
+    assert groq.calls == 1
+    assert isinstance(events[-1], ProviderCompleteEvent) and events[-1].provider == "groq"
+    assert len(recorded) == 2
+
+    t_primary, t_fallback = recorded
+    assert t_primary.outcome == "fallback_triggered"
+    assert t_primary.error_code == "PROVIDER_TIMEOUT"
+    assert t_primary.failure_phase == "before_first_chunk"
+    assert t_primary.first_chunk_ms is None
+    assert t_primary.chunks_received == 0
+    assert t_primary.timeout_seconds == 1
+    assert t_primary.latency_ms >= 900
+    assert t_primary.fallback_activated is True
+
+    assert t_fallback.outcome == "completed"
+    assert t_fallback.failure_phase is None
+    assert t_fallback.chunks_received == 2
+    assert t_fallback.first_chunk_ms is not None
+    assert 0 <= t_fallback.first_chunk_ms <= t_fallback.latency_ms
+    assert t_fallback.timeout_seconds == 1
+
+    # Verify telemetry contains zero secrets, prompts, bodies, or thought signatures
+    serialized = repr([asdict(t) for t in recorded])
+    for forbidden in (
+        "fake-gemini-key",
+        "fake-groq-key",
+        "SECRET_SYSTEM_PROMPT",
+        "SECRET_USER_PROMPT",
+        "hello world",
+        "skip_thought_signature",
+        "Bearer",
+    ):
+        assert forbidden not in serialized
+
+
+def test_timing_observability_failure_after_chunk_blocks_fallback():
+    from app.ai.provider import ProviderAttemptTelemetry
+
+    # Case 1: Text chunk arrives, then stream times out -> no fallback, PROVIDER_STREAM_INTERRUPTED
+    class _FailAfterTextChunkClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(models=SimpleNamespace(generate_content_stream=self._gen))
+
+        async def _gen(self, **kwargs):
+            async def _stream():
+                yield SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            finish_reason=None,
+                            content=SimpleNamespace(
+                                parts=[SimpleNamespace(function_call=None, text="Partial answer")]
+                            ),
+                        )
+                    ],
+                    usage_metadata=None,
+                )
+                await asyncio.sleep(2.0)
+
+            return _stream()
+
+    settings = _both_settings(ai_request_timeout_seconds=1)
+    p_text = GeminiProvider(settings, client=_FailAfterTextChunkClient())
+    fb = _StubProvider("groq", [AssistantDeltaEvent("groq", "should never execute")])
+    recorded_text: list[ProviderAttemptTelemetry] = []
+    evs_text = asyncio.run(
+        _collect(
+            FallbackAIProvider(p_text, fb, on_telemetry=recorded_text.append).stream_turn(
+                [ProviderMessage(role="user", content="hi")], []
+            )
+        )
+    )
+    assert fb.calls == 0
+    assert isinstance(evs_text[-1], ProviderErrorEvent)
+    assert evs_text[-1].code == "PROVIDER_STREAM_INTERRUPTED"
+    assert len(recorded_text) == 1
+    assert recorded_text[0].outcome == "stream_interrupted"
+    assert recorded_text[0].failure_phase == "after_stream_started"
+    assert recorded_text[0].chunks_received == 1
+    assert recorded_text[0].first_chunk_ms is not None
+    assert recorded_text[0].first_chunk_ms <= recorded_text[0].latency_ms
+    assert recorded_text[0].timeout_seconds == 1
+
+    # Case 2: Tool call chunk arrives (with thought_signature), then stream fails -> no fallback
+    class _FailAfterToolChunkClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(models=SimpleNamespace(generate_content_stream=self._gen))
+
+        async def _gen(self, **kwargs):
+            async def _stream():
+                yield SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            finish_reason=None,
+                            content=SimpleNamespace(
+                                parts=[
+                                    SimpleNamespace(
+                                        function_call=SimpleNamespace(
+                                            name="search_restaurants", args={"city": "Mumbai"}
+                                        ),
+                                        thought_signature=b"SECRET_SIG_BYTES",
+                                        text=None,
+                                    )
+                                ]
+                            ),
+                        )
+                    ],
+                    usage_metadata=None,
+                )
+                raise RuntimeError("mid-stream disconnect")
+
+            return _stream()
+
+    p_tool = GeminiProvider(_both_settings(), client=_FailAfterToolChunkClient())
+    recorded_tool: list[ProviderAttemptTelemetry] = []
+    evs_tool = asyncio.run(
+        _collect(
+            FallbackAIProvider(p_tool, fb, on_telemetry=recorded_tool.append).stream_turn(
+                [ProviderMessage(role="user", content="hi")], [SEARCH_TOOL]
+            )
+        )
+    )
+    assert fb.calls == 0
+    assert isinstance(evs_tool[-1], ProviderErrorEvent)
+    assert evs_tool[-1].code == "PROVIDER_UNAVAILABLE"
+    assert len(recorded_tool) == 1
+    assert recorded_tool[0].outcome == "error"
+    assert recorded_tool[0].failure_phase == "after_stream_started"
+    assert recorded_tool[0].chunks_received == 1
+    assert recorded_tool[0].first_chunk_ms is not None
+    assert recorded_tool[0].timeout_seconds == 5
+    assert "SECRET_SIG_BYTES" not in repr(recorded_tool[0])

@@ -180,7 +180,10 @@ class _FakeCartDB:
             return _FakeResult(rows=found)
         if "FROM cart_mutations" in sql:
             cid = params["cart_id_1"]
-            mid = params["mutation_id_1"]
+            mid = params.get("mutation_id_1")
+            if mid is None:
+                found = [m.id for (mcid, _), m in self.mutations.items() if mcid == cid][:1]
+                return _FakeResult(rows=found)
             m = self.mutations.get((cid, mid))
             return _FakeResult(rows=[m] if m else [])
         if "FROM restaurants" in sql:
@@ -600,7 +603,7 @@ def test_real_postgresql_cart_concurrency_placeholder():
     url = _get_test_db_url()
     assert url is not None
     _assert_isolated_test_database(url)
-    _run_alembic("0004_phase4_retention", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
 
     engine = create_engine(url, pool_pre_ping=True, pool_size=5, connect_args={"prepare_threshold": None})
     try:
@@ -809,3 +812,413 @@ def test_f02_first_time_clear_cart_initializes_persisted_empty_cart_at_version_o
     r1_replay = clear_cart(db, uid, CartClearRequest(mutation_id="clr-init", expected_version=0))  # type: ignore[arg-type]
     assert r1_replay.idempotent_replay is True
     assert r1_replay.version == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Package C1: Canonical safety fingerprint, persistence ordering & replay
+# ---------------------------------------------------------------------------
+
+
+class _SafetyFakeCartDB(_FakeCartDB):
+    """_FakeCartDB extension preserving active_diet and active_allergens across snapshots."""
+
+    def _save_snapshot(self):
+        self._snapshot = (
+            {
+                k: (
+                    v.id,
+                    v.user_id,
+                    v.restaurant_id,
+                    v.version,
+                    v.active_diet,
+                    list(v.active_allergens or []),
+                )
+                for k, v in self.carts.items()
+            },
+            {
+                k: (v.id, v.cart_id, v.dish_id, v.quantity, v.unit_price_paise_at_add)
+                for k, v in self.items.items()
+            },
+            dict(self.mutations),
+        )
+
+    def _restore_snapshot(self):
+        if self._snapshot is None:
+            return
+        c_snap, i_snap, m_snap = self._snapshot
+        self.carts = {
+            k: Cart(
+                id=v[0],
+                user_id=v[1],
+                restaurant_id=v[2],
+                version=v[3],
+                active_diet=v[4],
+                active_allergens=list(v[5]),
+            )
+            for k, v in c_snap.items()
+        }
+        self.items = {
+            k: CartItem(
+                id=v[0],
+                cart_id=v[1],
+                dish_id=v[2],
+                quantity=v[3],
+                unit_price_paise_at_add=v[4],
+            )
+            for k, v in i_snap.items()
+        }
+        self.mutations = dict(m_snap)
+
+
+def test_c1_fingerprint_normalizes_and_sorts_safety_constraints():
+    fp_none = compute_mutation_fingerprint(
+        operation="mutate_cart", expected_version=0, dish_id="D1", quantity=1, mode="add", diet=None, allergens=None
+    )
+    fp_empty = compute_mutation_fingerprint(
+        operation="mutate_cart", expected_version=0, dish_id="D1", quantity=1, mode="add", diet=None, allergens=[]
+    )
+    assert fp_none == fp_empty
+
+    fp_a = compute_mutation_fingerprint(
+        operation="mutate_cart",
+        expected_version=0,
+        dish_id="D1",
+        quantity=1,
+        mode="add",
+        diet="VEG",
+        allergens=["Peanut", " dairy ", "peanuts", "MILK"],
+    )
+    fp_b = compute_mutation_fingerprint(
+        operation="mutate_cart",
+        expected_version=0,
+        dish_id="D1",
+        quantity=1,
+        mode="add",
+        diet="veg",
+        allergens=["dairy", "peanut"],
+    )
+    assert fp_a == fp_b
+
+    # Unsupported allergens remain distinct and sorted
+    fp_u1 = compute_mutation_fingerprint(
+        operation="mutate_cart", expected_version=0, dish_id="D1", quantity=1, mode="add", allergens=["sesame", " Kiwi "]
+    )
+    fp_u2 = compute_mutation_fingerprint(
+        operation="mutate_cart", expected_version=0, dish_id="D1", quantity=1, mode="add", allergens=["kiwi", "sesame"]
+    )
+    assert fp_u1 == fp_u2
+    assert fp_u1 != fp_none
+
+    # Stricter diet changes fingerprint
+    fp_jain = compute_mutation_fingerprint(
+        operation="mutate_cart", expected_version=0, dish_id="D1", quantity=1, mode="add", diet="jain", allergens=["dairy", "peanut"]
+    )
+    assert fp_jain != fp_a
+
+    # clear_cart fingerprint remains independent
+    assert (
+        compute_mutation_fingerprint(operation="clear_cart", expected_version=1)
+        != compute_mutation_fingerprint(operation="mutate_cart", expected_version=1, dish_id="D1", quantity=1, mode="set")
+    )
+
+
+def test_c1_reordered_normalized_allergens_replay_idempotently():
+    uid = uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D0001": _make_dish("D0001", "R001", allergens=["soy"], verified_complete=True)},
+    )
+    now = _ist_to_utc(13, 0)
+
+    r1 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(
+            dish_id="D0001",
+            quantity=1,
+            mutation_id="c1-eq",
+            expected_version=0,
+            diet="veg",
+            allergens=["Peanut", " dairy ", "peanuts"],
+        ),
+        now_utc=now,
+    )
+    assert r1.version == 1
+    assert r1.idempotent_replay is False
+
+    r2 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(
+            dish_id="D0001",
+            quantity=1,
+            mutation_id="c1-eq",
+            expected_version=0,
+            diet="veg",
+            allergens=["dairy", "PEANUT"],
+        ),
+        now_utc=now,
+    )
+    assert r2.idempotent_replay is True
+    assert r2.version == 1
+    assert r2.items[0].quantity == 1
+    assert r2.active_diet == "veg"
+    assert set(r2.active_allergens) == {"peanut", "dairy"}
+
+
+def test_c1_same_mutation_id_with_new_allergen_or_stricter_diet_conflicts_and_persists():
+    uid = uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D_PEANUT": _make_dish("D_PEANUT", "R001", allergens=["peanut"], verified_complete=True)},
+    )
+    now = _ist_to_utc(13, 0)
+
+    r1 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(dish_id="D_PEANUT", quantity=1, mutation_id="c1-tight", expected_version=0),
+        now_utc=now,
+    )
+    assert r1.version == 1
+    assert r1.has_stale_items is False
+
+    # Retry with same mutation_id + newly added peanut allergy -> 409 IDEMPOTENCY_CONFLICT AND persisted!
+    with pytest.raises(CartServiceError) as exc_al:
+        mutate_cart(
+            db,  # type: ignore[arg-type]
+            uid,
+            CartMutationRequest(
+                dish_id="D_PEANUT",
+                quantity=1,
+                mutation_id="c1-tight",
+                expected_version=0,
+                allergens=["peanut"],
+            ),
+            now_utc=now,
+        )
+    assert exc_al.value.code == "IDEMPOTENCY_CONFLICT"
+    assert exc_al.value.http_status == 409
+    assert db.carts[uid].version == 1  # version NOT bumped by safety-only persist
+    assert "peanut" in db.carts[uid].active_allergens
+
+    # Retry with same mutation_id + stricter diet="jain" -> 409 IDEMPOTENCY_CONFLICT AND persisted!
+    with pytest.raises(CartServiceError) as exc_d:
+        mutate_cart(
+            db,  # type: ignore[arg-type]
+            uid,
+            CartMutationRequest(
+                dish_id="D_PEANUT",
+                quantity=1,
+                mutation_id="c1-tight",
+                expected_version=0,
+                diet="jain",
+            ),
+            now_utc=now,
+        )
+    assert exc_d.value.code == "IDEMPOTENCY_CONFLICT"
+    assert db.carts[uid].active_diet == "jain"
+    assert "peanut" in db.carts[uid].active_allergens
+    assert db.carts[uid].version == 1
+
+
+def test_c1_stale_expected_version_still_persists_new_safety_constraint():
+    uid = uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D0001": _make_dish("D0001", "R001", allergens=["soy"], verified_complete=True)},
+    )
+    now = _ist_to_utc(13, 0)
+
+    r1 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(dish_id="D0001", quantity=1, mutation_id="c1-v1", expected_version=0),
+        now_utc=now,
+    )
+    assert r1.version == 1
+
+    with pytest.raises(CartServiceError) as exc:
+        mutate_cart(
+            db,  # type: ignore[arg-type]
+            uid,
+            CartMutationRequest(
+                dish_id="D0001",
+                quantity=1,
+                mutation_id="c1-stale-v0",
+                expected_version=0,
+                diet="jain",
+                allergens=["sesame"],
+            ),
+            now_utc=now,
+        )
+    assert exc.value.code == "CART_VERSION_CONFLICT"
+    assert db.carts[uid].version == 1
+    assert db.carts[uid].active_diet == "jain"
+    assert "sesame" in db.carts[uid].active_allergens
+    # No phantom CartMutation row created for the rejected mutation
+    assert (db.carts[uid].id, "c1-stale-v0") not in db.mutations
+
+
+def test_c1_replay_after_external_safety_tightening_reflects_live_state_without_mutating_history():
+    from app.services.cart_service import record_session_safety_constraints
+
+    uid = uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D_PEANUT": _make_dish("D_PEANUT", "R001", veg_type="veg", jain_friendly=False, allergens=["peanut"], verified_complete=True)},
+    )
+    now = _ist_to_utc(13, 0)
+
+    r1 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(dish_id="D_PEANUT", quantity=1, mutation_id="c1-hist", expected_version=0),
+        now_utc=now,
+    )
+    assert r1.has_stale_items is False
+    assert r1.active_allergens == []
+
+    # External safety tightening (e.g. chat message) records jain + peanut allergy
+    record_session_safety_constraints(db, uid, diet="jain", allergens=["peanut"])  # type: ignore[arg-type]
+    assert db.carts[uid].version == 1
+
+    # Replaying the exact original mutation_id MUST reflect live stale/unsafe state
+    replayed = mutate_cart(
+        db,  # type: ignore[arg-type]
+        uid,
+        CartMutationRequest(dish_id="D_PEANUT", quantity=1, mutation_id="c1-hist", expected_version=0),
+        now_utc=now,
+    )
+    assert replayed.idempotent_replay is True
+    assert replayed.active_diet == "jain"
+    assert "peanut" in replayed.active_allergens
+    assert replayed.has_stale_items is True
+    assert "DIETARY_CONFLICT" in replayed.stale_reasons
+    assert "ALLERGEN_CONFLICT" in replayed.stale_reasons
+    assert replayed.items[0].safety_status == "DIETARY_CONFLICT"
+    assert "ALLERGEN_CONFLICT" in replayed.items[0].stale_reasons
+
+    # Original stored historical CartMutation.response_payload was NOT rewritten
+    stored = db.mutations[(db.carts[uid].id, "c1-hist")].response_payload
+    assert stored["active_diet"] is None
+    assert stored["active_allergens"] == []
+    assert stored["has_stale_items"] is False
+
+
+def test_c1_cross_user_isolation_and_rejected_safety_mutation_preserves_constraint():
+    u1, u2 = uuid.uuid4(), uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D_PEANUT": _make_dish("D_PEANUT", "R001", allergens=["peanut"], verified_complete=True)},
+    )
+    now = _ist_to_utc(13, 0)
+
+    # Rejected safety mutation persists peanut for u1 only, creates no CartMutation
+    with pytest.raises(CartServiceError) as exc:
+        mutate_cart(
+            db,  # type: ignore[arg-type]
+            u1,
+            CartMutationRequest(
+                dish_id="D_PEANUT",
+                quantity=1,
+                mutation_id="shared-mid",
+                expected_version=0,
+                allergens=["peanut"],
+            ),
+            now_utc=now,
+        )
+    assert exc.value.code == "ALLERGEN_CONFLICT"
+    assert "peanut" in db.carts[u1].active_allergens
+    assert (db.carts[u1].id, "shared-mid") not in db.mutations
+
+    # u2 can use the exact same mutation_id completely unaffected by u1's allergy
+    r_u2 = mutate_cart(
+        db,  # type: ignore[arg-type]
+        u2,
+        CartMutationRequest(
+            dish_id="D_PEANUT",
+            quantity=1,
+            mutation_id="shared-mid",
+            expected_version=0,
+        ),
+        now_utc=now,
+    )
+    assert r_u2.version == 1
+    assert r_u2.has_stale_items is False
+    assert r_u2.active_allergens == []
+
+    # Same mutation_id on u2 with different dish_id/quantity still triggers IDEMPOTENCY_CONFLICT
+    with pytest.raises(CartServiceError) as exc_diff:
+        mutate_cart(
+            db,  # type: ignore[arg-type]
+            u2,
+            CartMutationRequest(
+                dish_id="D_PEANUT",
+                quantity=2,
+                mutation_id="shared-mid",
+                expected_version=0,
+            ),
+            now_utc=now,
+        )
+    assert exc_diff.value.code == "IDEMPOTENCY_CONFLICT"
+
+    # Discovery call never bumps version
+    assert view_cart(db, u1, now_utc=now).version == 0  # type: ignore[arg-type]
+    assert view_cart(db, u2, now_utc=now).version == 1  # type: ignore[arg-type]
+
+
+def test_c1_rest_mcp_and_genie_share_conflict_and_persistence_semantics():
+    from unittest.mock import patch
+
+    from app.ai.tool_registry import execute_genie_tool
+    from app.api import routes_cart
+    from app.auth.dependencies import AuthenticatedUser
+
+    uid = uuid.uuid4()
+    db = _SafetyFakeCartDB(
+        restaurants={"R001": _make_rest("R001")},
+        dishes={"D_PEANUT": _make_dish("D_PEANUT", "R001", allergens=["peanut"], verified_complete=True)},
+    )
+
+    # REST adds D_PEANUT with mutation_id="chan-1"
+    with patch("app.services.cart_service.is_restaurant_open_at", return_value=True):
+        r_rest = routes_cart.update_cart_item(
+            CartMutationRequest(dish_id="D_PEANUT", quantity=1, mutation_id="chan-1", expected_version=0),
+            user=AuthenticatedUser(uid, "supabase_jwt", is_eval=False),
+            db=db,  # type: ignore[arg-type]
+        )
+        assert r_rest.version == 1
+
+        # REST retry with same mutation_id + new peanut allergy raises HTTP 409 AND persists allergy
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc_http:
+            routes_cart.update_cart_item(
+                CartMutationRequest(
+                    dish_id="D_PEANUT",
+                    quantity=1,
+                    mutation_id="chan-1",
+                    expected_version=0,
+                    allergens=["peanut"],
+                ),
+                user=AuthenticatedUser(uid, "supabase_jwt", is_eval=False),
+                db=db,  # type: ignore[arg-type]
+            )
+        assert exc_http.value.status_code == 409
+        assert exc_http.value.detail["code"] == "IDEMPOTENCY_CONFLICT"
+        assert "peanut" in db.carts[uid].active_allergens
+
+        # Genie add_to_cart with same user is blocked by the persisted peanut allergy
+        g_res = execute_genie_tool(
+            db,  # type: ignore[arg-type]
+            user_id=uid,
+            conversation_id=uuid.uuid4(),
+            turn_id=uuid.uuid4(),
+            tool_call_index=0,
+            tool_call_id="tc_c1",
+            tool_name="add_to_cart",
+            arguments={"dish_id": "D_PEANUT", "quantity": 1},
+        )
+        assert g_res.is_error is True
+        assert g_res.error_code == "ALLERGEN_CONFLICT"

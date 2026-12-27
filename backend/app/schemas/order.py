@@ -42,6 +42,8 @@ OrderErrorCode = Literal[
     "ORDER_NOT_FOUND",
     "ORDER_NOT_CANCELLABLE",
     "INVALID_ORDER_TIMING",
+    "DELIVERY_ADDRESS_REQUIRED",
+    "HUMAN_APPROVAL_REQUIRED",
     "FORBIDDEN",
 ]
 
@@ -123,6 +125,9 @@ class OrderPreviewResponse(BaseModel):
     required_acknowledgements: list[OrderErrorCode] = Field(default_factory=list)
     price_drift_detected: bool = False
     cross_contamination_warning: bool = False
+    approval_channel: str = "pending"
+    delivery_address: Optional[str] = None
+    delivery_city: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
     expires_at: datetime
 

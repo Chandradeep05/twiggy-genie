@@ -42,6 +42,7 @@ class DishDiscoveryItem(BaseModel):
     safety_status: str
     safety_reason: str
     cross_contamination_warning: bool
+    allergen_verification_status: Optional[str] = None
 
 
 class RestaurantDiscoveryItem(BaseModel):
@@ -70,6 +71,10 @@ class RestaurantDiscoveryResponse(BaseModel):
     unsupported_allergens: list[str]
     filtered_out_safety_count: int = 0
     filtered_out_closed_count: int = 0
+    confirmed_conflict_count: int = 0
+    unverified_partial_count: int = 0
+    unverified_empty_count: int = 0
+    allergen_verification_summary: Optional[str] = None
     cross_contamination_warning: bool = False
     filter_explanations: list[str] = Field(default_factory=list)
     empty_result_suggestions: list[str] = Field(default_factory=list)
@@ -106,5 +111,9 @@ class MenuResponse(BaseModel):
     applied_allergens: list[str]
     unsupported_allergens: list[str]
     hidden_for_safety_count: int = 0
+    confirmed_conflict_count: int = 0
+    unverified_partial_count: int = 0
+    unverified_empty_count: int = 0
+    allergen_verification_summary: Optional[str] = None
     cross_contamination_warning: bool = False
     filter_explanations: list[str] = Field(default_factory=list)

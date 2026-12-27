@@ -60,7 +60,7 @@ def pg5_engine():
     url = _get_test_db_url()
     assert url is not None
     _assert_isolated_test_database(url)
-    _run_alembic("0004_phase4_retention", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
 
     engine = create_engine(
         url, pool_pre_ping=True, pool_size=10, max_overflow=10, connect_args={"prepare_threshold": None}
@@ -358,3 +358,158 @@ def test_mcp_pg_concurrent_place_order_creates_one_order(pg5_env):
         assert len(failures) == 1
         assert failures[0]["code"] == "CONFIRMATION_ALREADY_USED"
         assert failures[0]["existing_order_id"] == successes[0]["id"]
+
+
+def test_mcp_pg_search_restaurants_normalizes_generic_and_meaningful_dish_queries(pg5_env):
+    app, _factory = pg5_env
+    with TestClient(app) as client:
+        tok, _uid = _provision_eval_token(client, diet="nonveg")
+
+        for generic in ("dinner", "LUNCH", "   ", "food"):
+            err, data = _call_tool(
+                client,
+                tok,
+                "search_restaurants",
+                {"city": "Bengaluru", "dish_query": generic, "max_price_paise": 25000},
+            )
+            assert not err
+            assert len(data["items"]) == 1
+            assert data["items"][0]["id"] == "R001"
+            dish_ids = [d["dish_id"] for d in data["items"][0]["matching_dishes"]]
+            assert "D_FAST" in dish_ids
+
+        # Meaningful dish query trims padding and still filters specifically.
+        err, specific = _call_tool(
+            client,
+            tok,
+            "search_restaurants",
+            {"city": "Bengaluru", "dish_query": "  Paneer Roll  "},
+        )
+        assert not err
+        assert len(specific["items"]) == 1
+        assert [d["dish_id"] for d in specific["items"][0]["matching_dishes"]] == ["D_FAST"]
+
+        # Unmatched specific query still excludes unrelated dishes cleanly.
+        err, missing = _call_tool(
+            client,
+            tok,
+            "search_restaurants",
+            {"city": "Bengaluru", "dish_query": "nonexistent_dish_xyz"},
+        )
+        assert not err
+        assert missing["items"] == []
+
+
+def test_mcp_pg_db_session_enforces_statement_and_lock_timeouts_without_leak(pg5_env, monkeypatch):
+    import time
+
+    import app.mcp.server as mcp_server_mod
+
+    url = _get_test_db_url()
+    assert url is not None
+    tiny_engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2.0,
+        connect_args={"prepare_threshold": None},
+    )
+    tiny_factory = sessionmaker(bind=tiny_engine, autoflush=False, expire_on_commit=False)
+
+    settings = Settings(
+        token_pepper="b" * 64,
+        supabase_url="https://example.supabase.co",
+        supabase_jwt_secret="s" * 32,
+        mcp_allowed_hosts="localhost:*,127.0.0.1:*,testserver",
+        eval_token_rate_limit_per_min=50,
+    )
+    app = create_app(settings_override=settings, session_factory_provider=lambda: tiny_factory)
+
+    from app.config import get_settings
+    from app.db.session import get_db
+
+    def _override_db():
+        s = tiny_factory()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_db] = _override_db
+
+    observed_timeouts: list[tuple[str, str]] = []
+    real_search = mcp_server_mod.catalog_search_restaurants
+
+    def _spying_search(db, query, **kwargs):
+        # Executed AFTER record_session_safety_constraints commits, verifying tx2 also gets timeouts.
+        stmt_to = db.execute(text("SHOW statement_timeout")).scalar_one()
+        lock_to = db.execute(text("SHOW lock_timeout")).scalar_one()
+        observed_timeouts.append((stmt_to, lock_to))
+        return real_search(db, query, **kwargs)
+
+    monkeypatch.setattr(mcp_server_mod, "catalog_search_restaurants", _spying_search)
+
+    try:
+        with TestClient(app) as client:
+            tok, _uid = _provision_eval_token(client, diet="nonveg")
+            # Tighten diet="veg" so record_session_safety_constraints commits tx1 before catalog search (tx2).
+            err, data = _call_tool(
+                client,
+                tok,
+                "search_restaurants",
+                {"city": "Bengaluru", "diet": "veg"},
+            )
+            assert not err and len(data["items"]) == 1
+            assert observed_timeouts == [("10s", "5s")]
+            assert tiny_engine.pool.checkedout() == 0
+
+            # Raw connection checkout from same pool must NOT inherit leaked session timeouts.
+            with tiny_factory() as clean_db:
+                assert clean_db.execute(text("SHOW statement_timeout")).scalar_one() == "0"
+                assert clean_db.execute(text("SHOW lock_timeout")).scalar_one() == "0"
+            assert tiny_engine.pool.checkedout() == 0
+
+            # Real statement_timeout cancellation (pg_sleep(15) aborted around 10s, pool remains clean).
+            def _slow_search(db, query, **kwargs):
+                db.execute(text("SELECT pg_sleep(15)"))
+                raise AssertionError("pg_sleep(15) should have hit 10s statement_timeout")
+
+            monkeypatch.setattr(mcp_server_mod, "catalog_search_restaurants", _slow_search)
+            t0 = time.monotonic()
+            err, timeout_payload = _call_tool(client, tok, "search_restaurants", {"city": "Bengaluru"})
+            elapsed = time.monotonic() - t0
+            assert err and timeout_payload["code"] == "INTERNAL_ERROR"
+            assert 9.0 <= elapsed < 14.0
+            assert tiny_engine.pool.checkedout() == 0
+
+            # Restore real search and prove pool works cleanly without leaked settings.
+            monkeypatch.setattr(mcp_server_mod, "catalog_search_restaurants", real_search)
+            err, recovered = _call_tool(client, tok, "search_restaurants", {"city": "Bengaluru"})
+            assert not err and len(recovered["items"]) == 1
+            assert tiny_engine.pool.checkedout() == 0
+
+            # Real lock_timeout (5s): hold row lock on D_FAST from separate connection while view/mutate contends.
+            holder_eng = create_engine(url, pool_pre_ping=True, connect_args={"prepare_threshold": None})
+            with holder_eng.connect() as holder_conn:
+                trans = holder_conn.begin()
+                try:
+                    holder_conn.execute(text("SELECT id FROM dishes WHERE id = 'D_FAST' FOR UPDATE"))
+
+                    def _contending_search(db, query, **kwargs):
+                        db.execute(text("SELECT id FROM dishes WHERE id = 'D_FAST' FOR UPDATE"))
+                        raise AssertionError("Lock contention should have timed out at 5s")
+
+                    monkeypatch.setattr(mcp_server_mod, "catalog_search_restaurants", _contending_search)
+                    t_lock = time.monotonic()
+                    err, lock_payload = _call_tool(client, tok, "search_restaurants", {"city": "Bengaluru"})
+                    lock_elapsed = time.monotonic() - t_lock
+                    assert err and lock_payload["code"] == "INTERNAL_ERROR"
+                    assert 4.0 <= lock_elapsed < 9.0
+                    assert tiny_engine.pool.checkedout() == 0
+                finally:
+                    trans.rollback()
+            holder_eng.dispose()
+    finally:
+        tiny_engine.dispose()

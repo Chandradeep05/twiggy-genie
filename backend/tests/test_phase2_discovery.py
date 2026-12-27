@@ -356,14 +356,14 @@ def test_catalog_endpoints_reject_invalid_jwt_without_fallback():
 
 def test_catalog_endpoints_validation_bounds_and_404():
     app, fake_db = _build_api_client(authed=True)
-    # Profile lookup returns None (both scalar_one_or_none and db.get)
+    # Profile lookup returns None (db.get); Cart lookup returns None (scalar_one_or_none)
     fake_db.get.return_value = None
-    prof_res = MagicMock()
-    prof_res.scalar_one_or_none.return_value = None
+    cart_none_res = MagicMock()
+    cart_none_res.scalar_one_or_none.return_value = None
     # Menu restaurant lookup returns None
     none_res = MagicMock()
     none_res.one_or_none.return_value = None
-    fake_db.execute.side_effect = [none_res, prof_res]
+    fake_db.execute.side_effect = [cart_none_res, none_res]
 
     with TestClient(app) as client:
         assert client.get("/api/restaurants?page_size=999").status_code == 422
@@ -395,12 +395,14 @@ def test_catalog_endpoints_reject_inverted_ranges_and_accept_equal_bounds():
             assert r_spice.status_code == 422
             assert "spice_level_min" in r_spice.json()["detail"]["message"]
 
-        # Valid equal-boundary ranges return 200 OK
-        fake_db.execute.side_effect = [empty_res]
+        # Valid equal-boundary ranges return 200 OK (prepend empty Cart constraint lookup)
+        cart_none_res = MagicMock()
+        cart_none_res.scalar_one_or_none.return_value = None
+        fake_db.execute.side_effect = [cart_none_res, empty_res]
         ok_rest = client.get("/api/restaurants?min_price_paise=10000&max_price_paise=10000&spice_level_min=2&spice_level_max=2")
         assert ok_rest.status_code == 200
 
-        fake_db.execute.side_effect = [count_res, empty_res]
+        fake_db.execute.side_effect = [cart_none_res, count_res, empty_res]
         ok_dish = client.get("/api/dishes?min_price_paise=10000&max_price_paise=10000&spice_level_min=2&spice_level_max=2&open_only=false")
         assert ok_dish.status_code == 200
 

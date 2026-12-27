@@ -85,6 +85,15 @@ class CartMutationRequest(BaseModel):
         ge=0,
         description="Optional optimistic concurrency check (0 for unpersisted empty cart).",
     )
+    diet: Optional[Literal["veg", "egg", "nonveg", "jain"]] = Field(
+        default=None,
+        description="Optional stricter dietary restriction to persist across the active cart/session.",
+    )
+    allergens: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional additional allergen restrictions to persist across the active cart/session.",
+    )
 
     @field_validator("dish_id")
     @classmethod
@@ -208,5 +217,7 @@ class CartResponse(BaseModel):
     has_stale_items: bool = False
     stale_reasons: list[CartErrorCode] = Field(default_factory=list)
     cross_contamination_warning: bool = False
+    active_diet: Optional[str] = None
+    active_allergens: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     idempotent_replay: bool = False

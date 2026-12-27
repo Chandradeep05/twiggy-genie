@@ -463,13 +463,13 @@ def test_health_ready_single_flight_prevents_cold_start_stampede(
     calls = 0
     state = {"ok": False}
 
-    def fake_probe(dsn: str, timeout_seconds: int = 3) -> bool:
+    def fake_probe(dsn: str, timeout_seconds: int = 3) -> tuple[bool, str]:
         nonlocal calls
         calls += 1
         time.sleep(0.05)
-        return state["ok"]
+        return state["ok"], ("ok" if state["ok"] else "unknown")
 
-    monkeypatch.setattr(health_module, "check_database_select_one", fake_probe)
+    monkeypatch.setattr(health_module, "check_database_readiness", fake_probe)
     health_module.reset_readiness_cache()
     settings = Settings(
         database_url="postgresql+psycopg://u:p@127.0.0.1:5432/db",

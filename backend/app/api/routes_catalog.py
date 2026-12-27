@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import AuthenticatedUser, get_current_user
 from app.db.session import get_db
 from app.schemas.catalog import DishSearchResponse, MenuResponse, RestaurantDiscoveryResponse
+from app.services.cart_service import get_effective_safety_constraints
 from app.services.catalog_service import (
     CatalogNotFoundError,
     DishSearchQuery,
@@ -89,6 +90,7 @@ def list_restaurants(
         spice_level_max=spice_level_max,
     )
     profile = get_profile_for_user(db, user.user_id)
+    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
     try:
         return search_restaurants(
             db,
@@ -109,8 +111,8 @@ def list_restaurants(
                 page=page,
                 page_size=page_size,
             ),
-            profile_diet=profile.diet if profile else None,
-            profile_allergens=profile.allergens if profile else None,
+            profile_diet=eff_diet,
+            profile_allergens=eff_allergens,
             user_city=profile.city if profile else None,
             user_lat=profile.lat if profile else None,
             user_lng=profile.lng if profile else None,
@@ -149,6 +151,7 @@ def list_dishes(
         spice_level_max=spice_level_max,
     )
     profile = get_profile_for_user(db, user.user_id)
+    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
     try:
         return search_dishes(
             db,
@@ -168,8 +171,8 @@ def list_dishes(
                 page=page,
                 page_size=page_size,
             ),
-            profile_diet=profile.diet if profile else None,
-            profile_allergens=profile.allergens if profile else None,
+            profile_diet=eff_diet,
+            profile_allergens=eff_allergens,
             user_city=profile.city if profile else None,
         )
     except ValueError as exc:
@@ -190,12 +193,13 @@ def read_restaurant_menu(
 ) -> MenuResponse:
     """Retrieve a restaurant's menu filtered deterministically by safety rules."""
     profile = get_profile_for_user(db, user.user_id)
+    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
     try:
         return get_restaurant_menu(
             db,
             restaurant_id,
-            profile_diet=profile.diet if profile else None,
-            profile_allergens=profile.allergens if profile else None,
+            profile_diet=eff_diet,
+            profile_allergens=eff_allergens,
             request_diet=diet,
             request_allergens=_split_allergens(allergens),
             user_lat=profile.lat if profile else None,

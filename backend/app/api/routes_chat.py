@@ -388,7 +388,11 @@ async def post_conversation_message(
                                 event_id=f"{current_turn_id}:{seq}",
                             )
                             req_acks = ev.payload.get("required_acknowledgements") or []
-                            if req_acks or ev.payload.get("confirmation_id"):
+                            if (
+                                req_acks
+                                or ev.payload.get("confirmation_id")
+                                or ev.payload.get("approval_channel") == "pending"
+                            ):
                                 seq += 1
                                 yield _format_sse(
                                     "confirmation_required",

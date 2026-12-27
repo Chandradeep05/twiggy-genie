@@ -276,3 +276,138 @@ def test_mcp_auth_contextvar_isolation_and_reset_on_exception(monkeypatch):
     assert ("u1", u1) in seen
     assert ("u2", u2) in seen
     assert current_mcp_user.get() is None
+
+
+def test_mcp_search_restaurants_normalization_parity_with_genie(monkeypatch):
+    import app.mcp.server as mcp_srv_mod
+
+    uid = uuid.uuid4()
+    monkeypatch.setattr(
+        "app.mcp.auth.authenticate_mcp_header",
+        lambda auth, settings, db: AuthenticatedUser(uid, "opaque_token", is_eval=True),
+    )
+    monkeypatch.setattr(
+        mcp_srv_mod,
+        "record_session_safety_constraints",
+        lambda db, u, **kwargs: (kwargs.get("diet"), list(kwargs.get("allergens") or [])),
+    )
+    monkeypatch.setattr(mcp_srv_mod, "get_profile_for_user", lambda db, u: None)
+
+    captured: list[tuple[str | None, str | None, int | None]] = []
+
+    class _FakeResp:
+        def model_dump(self, mode="json"):
+            return {
+                "items": [],
+                "pagination": {"page": 1, "page_size": 10, "total": 0, "total_pages": 0},
+            }
+
+    def _fake_search(db, q, **kwargs):
+        captured.append((q.cuisine, q.dish_query, q.max_price_paise))
+        return _FakeResp()
+
+    monkeypatch.setattr(mcp_srv_mod, "catalog_search_restaurants", _fake_search)
+
+    app = create_app(
+        settings_override=_make_settings(),
+        session_factory_provider=lambda: _fake_session_factory,
+    )
+    with TestClient(app) as client:
+        for req_id, arguments in (
+            (20, {"city": "Mumbai", "dish_query": "light"}),
+            (21, {"city": "Mumbai", "dish_query": "dessert", "max_price_paise": 15000}),
+            (22, {"city": "Pune", "cuisine": "North Indian", "dish_query": "sweet"}),
+            (23, {"city": "Bengaluru", "dish_query": "spicy paneer", "max_price_paise": 30000}),
+        ):
+            r = client.post(
+                "/mcp",
+                headers=MCP_HEADERS,
+                json=_rpc(
+                    "tools/call",
+                    {"name": "search_restaurants", "arguments": arguments},
+                    req_id=req_id,
+                ),
+            )
+            assert r.status_code == 200
+            assert r.json()["result"]["isError"] is False
+
+    assert captured == [
+        (None, None, None),
+        ("Desserts", None, 15000),
+        ("North Indian", None, None),
+        (None, "spicy paneer", 30000),
+    ]
+
+
+def test_mcp_search_restaurants_normalizes_dish_query_edges(monkeypatch):
+    import app.mcp.server as mcp_server_mod
+
+    uid = uuid.uuid4()
+    monkeypatch.setattr(
+        "app.mcp.auth.authenticate_mcp_header",
+        lambda auth, settings, db: AuthenticatedUser(uid, "opaque_token", is_eval=True),
+    )
+    monkeypatch.setattr(
+        mcp_server_mod,
+        "record_session_safety_constraints",
+        lambda db, user_id, **kwargs: (kwargs.get("diet"), list(kwargs.get("allergens") or [])),
+    )
+    monkeypatch.setattr(mcp_server_mod, "get_profile_for_user", lambda db, user_id: None)
+
+    captured_queries: list[dict] = []
+
+    class _FakeResp:
+        def model_dump(self, mode="json"):
+            return {"items": [], "pagination": {"page": 1, "page_size": 10, "total": 0, "total_pages": 0}}
+
+    def _fake_search(db, query, **kwargs):
+        captured_queries.append(
+            {
+                "city": query.city,
+                "cuisine": query.cuisine,
+                "dish_query": query.dish_query,
+                "max_price_paise": query.max_price_paise,
+                "page": query.page,
+                "page_size": query.page_size,
+            }
+        )
+        return _FakeResp()
+
+    monkeypatch.setattr(mcp_server_mod, "catalog_search_restaurants", _fake_search)
+
+    app = create_app(
+        settings_override=_make_settings(),
+        session_factory_provider=lambda: _fake_session_factory,
+    )
+    cases = [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("dinner", None),
+        ("Lunch", None),
+        ("BREAKFAST", None),
+        ("meal", None),
+        ("snacks", None),
+        ("  Masala Dosa  ", "Masala Dosa"),
+        ("dinner biryani", "dinner biryani"),
+    ]
+    with TestClient(app) as client:
+        for idx, (raw_query, expected_query) in enumerate(cases, start=1):
+            args = {"city": "Bengaluru", "cuisine": "Indian", "max_price_paise": 50000}
+            if raw_query is not None:
+                args["dish_query"] = raw_query
+            res = client.post(
+                "/mcp",
+                headers=MCP_HEADERS,
+                json=_rpc("tools/call", {"name": "search_restaurants", "arguments": args}, req_id=idx),
+            )
+            assert res.status_code == 200
+            assert res.json()["result"]["isError"] is False
+            assert captured_queries[-1] == {
+                "city": "Bengaluru",
+                "cuisine": "Indian",
+                "dish_query": expected_query,
+                "max_price_paise": 50000,
+                "page": 1,
+                "page_size": 10,
+            }

@@ -19,14 +19,21 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app.ai.tool_registry import normalize_search_filters
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory
 from app.mcp.auth import get_current_mcp_user
 from app.schemas.cart import CartMutationMode, CartMutationRequest
 from app.schemas.order import OrderPlaceRequest, OrderPreviewAcknowledgeRequest
-from app.services.cart_service import CartServiceError, mutate_cart, view_cart
+from app.services.cart_service import (
+    CartServiceError,
+    mutate_cart,
+    record_session_safety_constraints,
+    view_cart,
+)
 from app.services.catalog_service import (
     CatalogNotFoundError,
     RestaurantSearchQuery,
@@ -124,9 +131,21 @@ def create_mcp_server(
     @contextmanager
     def _db_session() -> Generator[Session, None, None]:
         db = session_factory_provider()()
+        listener_registered = False
+
+        def _apply_pg_timeouts(_session: Session, transaction: Any, connection: Any) -> None:
+            if not transaction.nested and connection.dialect.name == "postgresql":
+                connection.exec_driver_sql("SET LOCAL statement_timeout = '10000'")
+                connection.exec_driver_sql("SET LOCAL lock_timeout = '5000'")
+
+        if isinstance(db, Session):
+            event.listen(db, "after_begin", _apply_pg_timeouts)
+            listener_registered = True
         try:
             yield db
         finally:
+            if listener_registered:
+                event.remove(db, "after_begin", _apply_pg_timeouts)
             db.close()
 
     @mcp.tool(
@@ -188,17 +207,28 @@ def create_mcp_server(
         user = get_current_mcp_user()
         try:
             with _db_session() as db:
+                if diet is not None or allergens:
+                    persisted_diet, persisted_allergens = record_session_safety_constraints(
+                        db, user.user_id, diet=diet, allergens=list(allergens or [])
+                    )
+                else:
+                    persisted_diet, persisted_allergens = record_session_safety_constraints(
+                        db, user.user_id
+                    )
                 profile = get_profile_for_user(db, user.user_id)
+                effective_cuisine, effective_dish_query = normalize_search_filters(
+                    cuisine, dish_query
+                )
                 result = catalog_search_restaurants(
                     db,
                     RestaurantSearchQuery(
                         city=city,
-                        cuisine=cuisine,
-                        dish_query=dish_query,
+                        cuisine=effective_cuisine,
+                        dish_query=effective_dish_query,
                         min_price_paise=min_price_paise,
                         max_price_paise=max_price_paise,
-                        diet=diet,
-                        allergens=list(allergens or []),
+                        diet=persisted_diet or diet,
+                        allergens=persisted_allergens or list(allergens or []),
                         min_rating=min_rating,
                         max_eta_minutes=max_eta_minutes,
                         spice_level_min=spice_level_min,
@@ -240,14 +270,22 @@ def create_mcp_server(
         user = get_current_mcp_user()
         try:
             with _db_session() as db:
+                if diet is not None or allergens:
+                    persisted_diet, persisted_allergens = record_session_safety_constraints(
+                        db, user.user_id, diet=diet, allergens=list(allergens or [])
+                    )
+                else:
+                    persisted_diet, persisted_allergens = record_session_safety_constraints(
+                        db, user.user_id
+                    )
                 profile = get_profile_for_user(db, user.user_id)
                 result = get_restaurant_menu(
                     db,
                     rid,
                     profile_diet=profile.diet if profile else None,
                     profile_allergens=profile.allergens if profile else None,
-                    request_diet=diet,
-                    request_allergens=list(allergens or []),
+                    request_diet=persisted_diet or diet,
+                    request_allergens=persisted_allergens or list(allergens or []),
                     user_lat=profile.lat if profile else None,
                     user_lng=profile.lng if profile else None,
                     available_only=available_only,
@@ -274,6 +312,8 @@ def create_mcp_server(
         mutation_id: str,
         mode: CartMutationMode = "add",
         expected_version: Optional[int] = None,
+        diet: Optional[DietLiteral] = None,
+        allergens: Optional[list[str]] = None,
     ) -> CallToolResult:
         try:
             req = CartMutationRequest(
@@ -282,6 +322,8 @@ def create_mcp_server(
                 mode=mode,
                 mutation_id=mutation_id,
                 expected_version=expected_version,
+                diet=diet,
+                allergens=list(allergens or []),
             )
         except ValidationError as exc:
             return _tool_error("VALIDATION_ERROR", exc.errors()[0]["msg"])
@@ -322,6 +364,8 @@ def create_mcp_server(
         preview_session_id: Optional[str] = None,
         acknowledge_budget_exceeded: bool = False,
         acknowledge_high_value: bool = False,
+        diet: Optional[DietLiteral] = None,
+        allergens: Optional[list[str]] = None,
     ) -> CallToolResult:
         if preview_session_id is None and (acknowledge_budget_exceeded or acknowledge_high_value):
             return _tool_error(
@@ -330,10 +374,20 @@ def create_mcp_server(
             )
 
         user = get_current_mcp_user()
+        is_eval = user.auth_method == "opaque_token" and user.is_eval
         try:
             with _db_session() as db:
                 if preview_session_id is None:
-                    return _tool_ok(order_preview_order(db, user.user_id).model_dump(mode="json"))
+                    return _tool_ok(
+                        order_preview_order(
+                            db,
+                            user.user_id,
+                            is_eval=is_eval,
+                            approval_channel="eval_mcp" if is_eval else "pending",
+                            extra_diet=diet,
+                            extra_allergens=list(allergens or []),
+                        ).model_dump(mode="json")
+                    )
 
                 parsed = _parse_uuid(preview_session_id, "preview_session_id")
                 if isinstance(parsed, CallToolResult):
@@ -343,7 +397,14 @@ def create_mcp_server(
                     acknowledge_high_value=acknowledge_high_value,
                 )
                 return _tool_ok(
-                    acknowledge_preview(db, user.user_id, parsed, ack_req).model_dump(mode="json")
+                    acknowledge_preview(
+                        db,
+                        user.user_id,
+                        parsed,
+                        ack_req,
+                        is_eval=is_eval,
+                        approval_channel="eval_mcp" if is_eval else "mcp",
+                    ).model_dump(mode="json")
                 )
         except OrderServiceError as exc:
             return _tool_error(
@@ -379,9 +440,18 @@ def create_mcp_server(
             return _tool_error("VALIDATION_ERROR", exc.errors()[0]["msg"])
 
         user = get_current_mcp_user()
+        is_eval = user.auth_method == "opaque_token" and user.is_eval
         try:
             with _db_session() as db:
-                return _tool_ok(order_place_order(db, user.user_id, req).model_dump(mode="json"))
+                return _tool_ok(
+                    order_place_order(
+                        db,
+                        user.user_id,
+                        req,
+                        is_eval=is_eval,
+                        caller_channel="eval_mcp" if is_eval else "mcp",
+                    ).model_dump(mode="json")
+                )
         except OrderServiceError as exc:
             return _tool_error(
                 exc.code,

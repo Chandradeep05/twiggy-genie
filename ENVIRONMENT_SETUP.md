@@ -30,8 +30,8 @@ twiggy-genie/
 │   ├── requirements.lock.txt    # Locked Python environment snapshot
 │   ├── docker-compose.test.yml  # Disposable loopback PostgreSQL 17 test container
 │   ├── alembic.ini
-│   ├── alembic/               # Schema migrations (0001..0005)
-│   ├── app/                   # FastAPI modular monolith + /mcp
+│   ├── alembic/               # Schema migrations (0001..0007; 0007 enables RLS)
+│   ├── app/                   # FastAPI modular monolith, domain services, /mcp & run_eval.py
 │   └── tests/                 # Unit, protocol, PG 17 integration & E2E backend harness
 └── frontend/
     ├── .env.example           # Safe frontend public env template
@@ -84,12 +84,12 @@ twiggy-genie/
 
 Copy exact connection strings from **Supabase Dashboard → Connect**:
 
-1. **`MIGRATION_DATABASE_URL` (Direct Connection):** Used exclusively by Alembic (`backend/alembic/env.py`) with `NullPool` for DDL migrations (`alembic upgrade head`). Alembic refuses to run if this variable is unset.
+1. **`MIGRATION_DATABASE_URL` (Direct Connection):** Used exclusively by Alembic (`backend/alembic/env.py`) with `NullPool` for DDL migrations (`0001_initial_phase1` through `0007_enable_rls`, ending with fail-closed PostgreSQL RLS on all `15` `public` tables via `alembic upgrade head`). Alembic refuses to run if this variable is unset.
 2. **`DATABASE_URL` (Runtime Pooler Connection):** Used by FastAPI (`backend/app/db/session.py`) with `prepare_threshold=None`, `pool_pre_ping=True`, `pool_size=5`, and `max_overflow=5`:
    - **Transaction Pooling (PgBouncer transaction mode):** Configured for compatibility by disabling `psycopg` prepared statements (`prepare_threshold=None`) and using transaction-scoped `SET LOCAL` timeouts inside tool execution sessions.
    - **Session Pooling (PgBouncer session mode):** The configured driver settings are compatible in principle with session-mode connections. However, this mode has not been independently verified in the current deployment.
    - *Verification note:* Connectivity (`SELECT 1` and read-only queries) has been verified only against the single configured `DATABASE_URL` environment, not separately benchmarked against both pooler modes under production load.
-3. **`TEST_DATABASE_URL` (Isolated Loopback Test DB):** Strictly separated from development/hosted databases. Backend integration tests enforce `_assert_isolated_test_database` (loopback host + `test` in database name + non-Supabase + must not match `DATABASE_URL`).
+3. **`TEST_DATABASE_URL` (Isolated Loopback Test DB):** Strictly separated from development/hosted databases. Backend integration tests and `python -m app.scripts.run_eval` enforce isolation checks (loopback host + `test` (or `eval` for `run_eval`) in database name + non-Supabase + must not match `DATABASE_URL` or `MIGRATION_DATABASE_URL`).
 
 **Migrations do not run automatically on application startup.** Before running `alembic upgrade head`, always verify which target database `MIGRATION_DATABASE_URL` points to and inspect its current revision with `alembic current` from `backend/`.
 

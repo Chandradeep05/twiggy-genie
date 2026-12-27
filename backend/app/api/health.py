@@ -18,6 +18,28 @@ logger = logging.getLogger("twiggy.health")
 router = APIRouter(tags=["health"])
 
 DatabaseStatus = Literal["ok", "unconfigured", "unavailable"]
+SchemaStatus = Literal["ok", "behind", "mismatch", "missing", "unknown"]
+
+EXPECTED_ALEMBIC_HEAD = "0007_enable_rls"
+REQUIRED_PUBLIC_TABLES: frozenset[str] = frozenset(
+    {
+        "alembic_version",
+        "users",
+        "profiles",
+        "api_tokens",
+        "restaurants",
+        "dishes",
+        "carts",
+        "cart_items",
+        "cart_mutations",
+        "order_preview_sessions",
+        "confirmations",
+        "orders",
+        "order_items",
+        "conversations",
+        "conversation_messages",
+    }
+)
 
 # Short-TTL single-flight readiness cache: prevents both steady-state and
 # concurrent cold-start/TTL-expiry DB connection stampedes without hiding outages.
@@ -35,6 +57,7 @@ class HealthResponse(BaseModel):
     service: str
     environment: str
     database: DatabaseStatus
+    schema_status: SchemaStatus = "unknown"
 
 
 def reset_readiness_cache() -> None:
@@ -44,8 +67,8 @@ def reset_readiness_cache() -> None:
         _cached_result = None
 
 
-def check_database_select_one(dsn: str, timeout_seconds: int = 3) -> bool:
-    """Execute a real PostgreSQL SELECT 1 probe with bounded timeout."""
+def check_database_readiness(dsn: str, timeout_seconds: int = 3) -> tuple[bool, SchemaStatus]:
+    """Execute SELECT 1, check Alembic revision, and verify required public tables exist."""
     try:
         with psycopg.connect(
             dsn,
@@ -55,11 +78,48 @@ def check_database_select_one(dsn: str, timeout_seconds: int = 3) -> bool:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 row = cur.fetchone()
-                return bool(row and row[0] == 1)
+                if not (row and row[0] == 1):
+                    return False, "unknown"
+
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public'"
+                )
+                present_tables = {r[0] for r in cur.fetchall()}
+                if not REQUIRED_PUBLIC_TABLES.issubset(present_tables):
+                    logger.warning("schema_readiness_missing_tables")
+                    return True, "missing"
+
+                cur.execute("SELECT version_num FROM alembic_version")
+                revs = [r[0] for r in cur.fetchall()]
+                if len(revs) != 1:
+                    logger.warning("schema_readiness_invalid_revision_count count=%d", len(revs))
+                    return True, "mismatch"
+                rev = revs[0]
+                if rev == EXPECTED_ALEMBIC_HEAD:
+                    return True, "ok"
+                if rev in (
+                    "0001_initial_phase1",
+                    "0002_phase3_carts",
+                    "0003_phase4_orders",
+                    "0004_phase4_retention",
+                    "0005_phase6_conversations",
+                    "0006_p0_safety_and_approval",
+                ):
+                    logger.warning("schema_readiness_behind")
+                    return True, "behind"
+                logger.warning("schema_readiness_unexpected_revision")
+                return True, "mismatch"
     except Exception:
         # Never log raw DSN, credentials, or internal connection strings.
         logger.warning("database_readiness_probe_failed")
-        return False
+        return False, "unknown"
+
+
+def check_database_select_one(dsn: str, timeout_seconds: int = 3) -> bool:
+    """Backwards-compatible readiness helper returning True only when DB & schema are ready."""
+    db_ok, schema_state = check_database_readiness(dsn, timeout_seconds=timeout_seconds)
+    return db_ok and schema_state == "ok"
 
 
 def _evaluate_readiness(settings: Settings) -> HealthResponse:
@@ -71,6 +131,7 @@ def _evaluate_readiness(settings: Settings) -> HealthResponse:
             service=settings.app_name,
             environment=settings.app_env,
             database="unconfigured",
+            schema_status="unknown",
         )
 
     ttl = settings.db_health_cache_ttl_seconds
@@ -83,22 +144,30 @@ def _evaluate_readiness(settings: Settings) -> HealthResponse:
                     return cached_resp.model_copy()
 
             # Single-flight probe under lock (bounded by connect_timeout).
-            db_ok = check_database_select_one(dsn, timeout_seconds=settings.db_health_timeout_seconds)
+            db_ok, schema_state = check_database_readiness(
+                dsn, timeout_seconds=settings.db_health_timeout_seconds
+            )
+            ready = db_ok and schema_state == "ok"
             result = HealthResponse(
-                status="ready" if db_ok else "not_ready",
+                status="ready" if ready else "not_ready",
                 service=settings.app_name,
                 environment=settings.app_env,
                 database="ok" if db_ok else "unavailable",
+                schema_status=schema_state,
             )
             _cached_result = (time.monotonic(), dsn, result.model_copy())
             return result
 
-    db_ok = check_database_select_one(dsn, timeout_seconds=settings.db_health_timeout_seconds)
+    db_ok, schema_state = check_database_readiness(
+        dsn, timeout_seconds=settings.db_health_timeout_seconds
+    )
+    ready = db_ok and schema_state == "ok"
     return HealthResponse(
-        status="ready" if db_ok else "not_ready",
+        status="ready" if ready else "not_ready",
         service=settings.app_name,
         environment=settings.app_env,
         database="ok" if db_ok else "unavailable",
+        schema_status=schema_state,
     )
 
 

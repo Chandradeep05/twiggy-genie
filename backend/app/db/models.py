@@ -274,6 +274,10 @@ class Cart(Base):
     version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    active_diet: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    active_allergens: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -296,6 +300,10 @@ class Cart(Base):
     __table_args__ = (
         UniqueConstraint("user_id", name="uq_carts_user_id"),
         CheckConstraint("version >= 1", name="ck_carts_version_positive"),
+        CheckConstraint(
+            "active_diet IS NULL OR active_diet IN ('veg', 'egg', 'nonveg', 'jain')",
+            name="ck_carts_active_diet",
+        ),
     )
 
 
@@ -410,6 +418,12 @@ class OrderPreviewSession(Base):
     high_value_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     budget_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     high_value_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approval_channel: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_address_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    delivery_city_snapshot: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -426,6 +440,10 @@ class OrderPreviewSession(Base):
         CheckConstraint("prep_minutes > 0", name="ck_preview_sessions_prep_pos"),
         CheckConstraint("eta_minutes > prep_minutes", name="ck_preview_sessions_eta_gt_prep"),
         CheckConstraint("eta_basis IN ('coordinate_estimate', 'city_estimate')", name="ck_preview_sessions_eta_basis"),
+        CheckConstraint(
+            "approval_channel IN ('pending', 'web_human', 'eval_mcp')",
+            name="ck_order_preview_sessions_approval_channel",
+        ),
         Index("ix_preview_sessions_user_cart", "user_id", "cart_id", "cart_version"),
     )
 
@@ -459,6 +477,12 @@ class Confirmation(Base):
     eta_basis: Mapped[str] = mapped_column(String(32), nullable=False)
     budget_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     high_value_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approval_channel: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_address_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    delivery_city_snapshot: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -476,6 +500,10 @@ class Confirmation(Base):
         CheckConstraint("prep_minutes > 0", name="ck_confirmations_prep_pos"),
         CheckConstraint("eta_minutes > prep_minutes", name="ck_confirmations_eta_gt_prep"),
         CheckConstraint("eta_basis IN ('coordinate_estimate', 'city_estimate')", name="ck_confirmations_eta_basis"),
+        CheckConstraint(
+            "approval_channel IN ('pending', 'web_human', 'eval_mcp')",
+            name="ck_confirmations_approval_channel",
+        ),
         Index("ix_confirmations_user_cart", "user_id", "cart_id", "cart_version"),
     )
 
@@ -595,6 +623,10 @@ class Conversation(Base):
     active_turn_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    constraint_diet: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    constraint_allergens: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -612,6 +644,10 @@ class Conversation(Base):
 
     __table_args__ = (
         Index("ix_conversations_user_updated", "user_id", updated_at.desc()),
+        CheckConstraint(
+            "constraint_diet IS NULL OR constraint_diet IN ('veg', 'egg', 'nonveg', 'jain')",
+            name="ck_conversations_constraint_diet",
+        ),
     )
 
 

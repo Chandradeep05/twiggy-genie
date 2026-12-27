@@ -164,8 +164,33 @@ def _build_dish_item(
         safety_status=safety_status,
         safety_reason=safety_reason,
         cross_contamination_warning=al_res.cross_contamination_warning,
+        allergen_verification_status=al_res.verification_status,
     )
     return eligible, item
+
+
+def _allergen_verification_summary(
+    *,
+    has_allergens: bool,
+    confirmed_conflict: int,
+    unverified_partial: int,
+    unverified_empty: int,
+) -> Optional[str]:
+    if not has_allergens:
+        return None
+    parts: list[str] = []
+    if confirmed_conflict:
+        parts.append(f"{confirmed_conflict} with confirmed allergen presence")
+    if unverified_partial:
+        parts.append(f"{unverified_partial} with incomplete/unverified allergen lists")
+    if unverified_empty:
+        parts.append(f"{unverified_empty} with empty/unverified allergen lists")
+    detail = ", ".join(parts) if parts else "none evaluated"
+    return (
+        f"Dataset allergen completeness is unverified; excluded dishes ({detail}). "
+        "Absence of an allergen in an unverified list is NOT proof of safety, "
+        "and kitchen cross-contamination is unverified."
+    )
 
 
 def _empty_suggestions(
@@ -323,11 +348,23 @@ def search_restaurants(
 
     dishes_by_rest: dict[str, list[DishDiscoveryItem]] = {rid: [] for rid in rest_ids}
     safety_filtered = 0
+    confirmed_conflict_count = 0
+    unverified_partial_count = 0
+    unverified_empty_count = 0
     for dish in db.execute(d_stmt).scalars().all():
         r_row, _ = rest_lookup[dish.restaurant_id]
         eligible, item = _build_dish_item(dish, r_row.name, r_row.city, r_row.cuisine, ctx)
         if not eligible:
             safety_filtered += 1
+            if item.allergen_verification_status == "CONFIRMED_CONFLICT":
+                confirmed_conflict_count += 1
+            elif item.allergen_verification_status == "UNVERIFIED_PARTIAL_LIST":
+                unverified_partial_count += 1
+            elif item.allergen_verification_status in (
+                "UNVERIFIED_EMPTY_LIST",
+                "UNVERIFIED_MISSING_OR_MALFORMED",
+            ):
+                unverified_empty_count += 1
             continue
         bucket = dishes_by_rest[dish.restaurant_id]
         if len(bucket) < MAX_DISHES_PER_RESTAURANT_SEARCH:
@@ -384,6 +421,15 @@ def search_restaurants(
         unsupported_allergens=ctx.unsupported_allergens,
         filtered_out_safety_count=safety_filtered,
         filtered_out_closed_count=closed_filtered,
+        confirmed_conflict_count=confirmed_conflict_count,
+        unverified_partial_count=unverified_partial_count,
+        unverified_empty_count=unverified_empty_count,
+        allergen_verification_summary=_allergen_verification_summary(
+            has_allergens=ctx.has_allergens,
+            confirmed_conflict=confirmed_conflict_count,
+            unverified_partial=unverified_partial_count,
+            unverified_empty=unverified_empty_count,
+        ),
         cross_contamination_warning=ctx.has_allergens,
         filter_explanations=explanations,
         empty_result_suggestions=(
@@ -572,10 +618,22 @@ def get_restaurant_menu(
     dishes = db.execute(d_stmt).scalars().all()
     eligible_items: list[DishDiscoveryItem] = []
     hidden_count = 0
+    confirmed_conflict_count = 0
+    unverified_partial_count = 0
+    unverified_empty_count = 0
     for dish in dishes:
         eligible, item = _build_dish_item(dish, r_row.name, r_row.city, r_row.cuisine, ctx)
         if not eligible:
             hidden_count += 1
+            if item.allergen_verification_status == "CONFIRMED_CONFLICT":
+                confirmed_conflict_count += 1
+            elif item.allergen_verification_status == "UNVERIFIED_PARTIAL_LIST":
+                unverified_partial_count += 1
+            elif item.allergen_verification_status in (
+                "UNVERIFIED_EMPTY_LIST",
+                "UNVERIFIED_MISSING_OR_MALFORMED",
+            ):
+                unverified_empty_count += 1
             continue
         eligible_items.append(item)
 
@@ -611,6 +669,15 @@ def get_restaurant_menu(
         applied_allergens=ctx.allergens,
         unsupported_allergens=ctx.unsupported_allergens,
         hidden_for_safety_count=hidden_count,
+        confirmed_conflict_count=confirmed_conflict_count,
+        unverified_partial_count=unverified_partial_count,
+        unverified_empty_count=unverified_empty_count,
+        allergen_verification_summary=_allergen_verification_summary(
+            has_allergens=ctx.has_allergens,
+            confirmed_conflict=confirmed_conflict_count,
+            unverified_partial=unverified_partial_count,
+            unverified_empty=unverified_empty_count,
+        ),
         cross_contamination_warning=ctx.has_allergens,
         filter_explanations=explanations,
     )

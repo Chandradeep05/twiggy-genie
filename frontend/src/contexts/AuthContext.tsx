@@ -128,12 +128,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           needsConfirmation: false,
         };
       }
-      const { data, error } = await supabase.auth.signUp({ email, password });
+      const emailRedirectTo =
+        typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : undefined;
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        ...(emailRedirectTo ? { options: { emailRedirectTo } } : {}),
+      });
       if (error) {
         return { error: error.message, needsConfirmation: false };
       }
       setSession(data.session ?? null);
-      setUser(data.user ?? null);
+      setUser(data.session?.user ?? null);
       return { error: null, needsConfirmation: data.session === null };
     },
     [getSupabase, configError]

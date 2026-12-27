@@ -88,7 +88,9 @@ def test_health_ready_returns_503_when_db_unconfigured() -> None:
 
 
 def test_health_ready_returns_503_when_db_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(health_module, "check_database_select_one", lambda dsn, timeout_seconds=3: False)
+    monkeypatch.setattr(
+        health_module, "check_database_readiness", lambda dsn, timeout_seconds=3: (False, "unknown")
+    )
     client = _client_with_settings(
         Settings(database_url="postgresql+psycopg://user:secret@127.0.0.1:5432/nonexistent")
     )
@@ -97,12 +99,15 @@ def test_health_ready_returns_503_when_db_unreachable(monkeypatch: pytest.Monkey
     body = resp.json()
     assert body["status"] == "not_ready"
     assert body["database"] == "unavailable"
+    assert body["schema_status"] == "unknown"
     assert "secret" not in resp.text
 
 
 def test_health_ready_returns_200_when_db_probe_mock_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     # Mocked probe only — does NOT substitute for real PostgreSQL integration test.
-    monkeypatch.setattr(health_module, "check_database_select_one", lambda dsn, timeout_seconds=3: True)
+    monkeypatch.setattr(
+        health_module, "check_database_readiness", lambda dsn, timeout_seconds=3: (True, "ok")
+    )
     client = _client_with_settings(
         Settings(database_url="postgresql+psycopg://user:pass@127.0.0.1:5432/twiggy")
     )
@@ -111,6 +116,7 @@ def test_health_ready_returns_200_when_db_probe_mock_succeeds(monkeypatch: pytes
     body = resp.json()
     assert body["status"] == "ready"
     assert body["database"] == "ok"
+    assert body["schema_status"] == "ok"
 
 
 def test_health_ready_ttl_cache_prevents_connection_amplification(
@@ -118,12 +124,12 @@ def test_health_ready_ttl_cache_prevents_connection_amplification(
 ) -> None:
     calls = 0
 
-    def fake_probe(dsn: str, timeout_seconds: int = 3) -> bool:
+    def fake_probe(dsn: str, timeout_seconds: int = 3) -> tuple[bool, str]:
         nonlocal calls
         calls += 1
-        return True
+        return True, "ok"
 
-    monkeypatch.setattr(health_module, "check_database_select_one", fake_probe)
+    monkeypatch.setattr(health_module, "check_database_readiness", fake_probe)
     client = _client_with_settings(
         Settings(
             database_url="postgresql+psycopg://user:pass@127.0.0.1:5432/twiggy",

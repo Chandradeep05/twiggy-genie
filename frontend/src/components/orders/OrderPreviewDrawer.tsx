@@ -45,11 +45,15 @@ export function OrderPreviewDrawer() {
   const allRequiredAcksChecked =
     (!needsBudgetAck || ackBudgetChecked) && (!needsHighValueAck || ackHighValueChecked);
 
+  const hasDeliveryAddress = Boolean(
+    deliverySummary?.delivery_address && deliverySummary.delivery_address.trim().length > 0
+  );
   const canConfirm =
     status === "review" &&
     preview !== null &&
     preview.confirmation_id !== null &&
-    !hasPendingAcks;
+    !hasPendingAcks &&
+    hasDeliveryAddress;
 
   return (
     <div
@@ -149,8 +153,8 @@ export function OrderPreviewDrawer() {
                       {deliverySummary.city ? `, ${deliverySummary.city}` : ""}
                     </span>
                   ) : (
-                    <span>
-                      No delivery address saved.{" "}
+                    <span className="text-danger">
+                      Delivery address required before placing an order.{" "}
                       <Link href="/profile" className="font-medium text-brand underline">
                         Add in Profile
                       </Link>

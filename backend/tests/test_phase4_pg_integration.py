@@ -66,6 +66,7 @@ def pg4_engine():
     _run_alembic("0004_phase4_retention", "upgrade", url)
     _run_alembic("0003_phase4_orders", "downgrade", url)
     _run_alembic("0004_phase4_retention", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
 
     engine = create_engine(
         url, pool_pre_ping=True, pool_size=10, max_overflow=10, connect_args={"prepare_threshold": None}
@@ -190,7 +191,9 @@ def test_pg4_independent_budget_and_high_value_acknowledgements(pg4_factory):
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_SLOW", quantity=1, mutation_id="m-1"), now_utc=now
         )
-        p_exact = preview_order(db, uid, now_utc=now)
+        p_exact = preview_order(
+            db, uid, is_eval=False, approval_channel="web_human", now_utc=now
+        )
         assert p_exact.total_paise == 200000
         assert p_exact.high_value_required is False
         assert p_exact.budget_exceeded is True
@@ -205,7 +208,9 @@ def test_pg4_independent_budget_and_high_value_acknowledgements(pg4_factory):
         old_ps = db.get(OrderPreviewSession, p_exact.preview_session_id)
         assert old_ps is not None and old_ps.invalidated_at is not None
 
-        p_both = preview_order(db, uid, now_utc=now)
+        p_both = preview_order(
+            db, uid, is_eval=False, approval_channel="web_human", now_utc=now
+        )
         assert p_both.total_paise == 220000
         assert p_both.prep_minutes == 12  # MIN(12, 25) per founder decision #4
         assert p_both.budget_exceeded is True and p_both.high_value_required is True
@@ -217,6 +222,8 @@ def test_pg4_independent_budget_and_high_value_acknowledgements(pg4_factory):
             uid,
             p_both.preview_session_id,
             OrderPreviewAcknowledgeRequest(acknowledge_budget_exceeded=True),
+            is_eval=False,
+            approval_channel="web_human",
             now_utc=now,
         )
         assert a1.confirmation_id is None
@@ -230,6 +237,8 @@ def test_pg4_independent_budget_and_high_value_acknowledgements(pg4_factory):
             uid,
             p_both.preview_session_id,
             OrderPreviewAcknowledgeRequest(acknowledge_high_value=True),
+            is_eval=False,
+            approval_channel="web_human",
             now_utc=now,
         )
         assert a2.confirmation_id is not None
@@ -243,6 +252,8 @@ def test_pg4_independent_budget_and_high_value_acknowledgements(pg4_factory):
                 other,
                 p_both.preview_session_id,
                 OrderPreviewAcknowledgeRequest(acknowledge_high_value=True),
+                is_eval=False,
+                approval_channel="web_human",
                 now_utc=now,
             )
         assert exc.value.code == "PREVIEW_NOT_FOUND"
@@ -255,7 +266,7 @@ def test_pg4_concurrent_placement_creates_one_order_and_immutable_snapshots(pg4_
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_FAST", quantity=2, mutation_id="m-1"), now_utc=now
         )
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is not None
         conf_id = p.confirmation_id
 
@@ -268,6 +279,8 @@ def test_pg4_concurrent_placement_creates_one_order_and_immutable_snapshots(pg4_
                 db,
                 uid,
                 OrderPlaceRequest(confirmation_id=conf_id, customer_instructions="Ring bell"),
+                is_eval=False,
+                caller_channel="web_human",
                 now_utc=now,
             )
 
@@ -316,7 +329,7 @@ def test_pg4_price_drift_rejects_placement_and_cancel_lifecycle(pg4_factory):
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_FAST", quantity=1, mutation_id="m-1"), now_utc=now
         )
-        p1 = preview_order(db, uid, now_utc=now)
+        p1 = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p1.confirmation_id is not None
 
         # Price drifts before placement -> CONFIRMATION_STALE
@@ -326,13 +339,27 @@ def test_pg4_price_drift_rejects_placement_and_cancel_lifecycle(pg4_factory):
         d.source_price_rupees = 250
         db.commit()
         with pytest.raises(OrderServiceError) as exc_drift:
-            place_order(db, uid, OrderPlaceRequest(confirmation_id=p1.confirmation_id), now_utc=now)
+            place_order(
+                db,
+                uid,
+                OrderPlaceRequest(confirmation_id=p1.confirmation_id),
+                is_eval=False,
+                caller_channel="web_human",
+                now_utc=now,
+            )
         assert exc_drift.value.code == "CONFIRMATION_STALE"
 
         # Fresh preview & place at new price
-        p2 = preview_order(db, uid, now_utc=now)
+        p2 = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p2.confirmation_id is not None
-        order = place_order(db, uid, OrderPlaceRequest(confirmation_id=p2.confirmation_id), now_utc=now)
+        order = place_order(
+            db,
+            uid,
+            OrderPlaceRequest(confirmation_id=p2.confirmation_id),
+            is_eval=False,
+            caller_channel="web_human",
+            now_utc=now,
+        )
 
         # Cross-user cannot view or cancel
         with pytest.raises(OrderServiceError) as exc_get:
@@ -366,15 +393,26 @@ def test_pg4_user_deletion_blocked_when_order_exists(pg4_factory):
         mutate_cart(
             db, uid_with_order, CartMutationRequest(dish_id="D_FAST", quantity=1, mutation_id="m-a1"), now_utc=now
         )
-        p = preview_order(db, uid_with_order, now_utc=now)
+        p = preview_order(
+            db, uid_with_order, is_eval=False, approval_channel="web_human", now_utc=now
+        )
         assert p.confirmation_id is not None
-        order = place_order(db, uid_with_order, OrderPlaceRequest(confirmation_id=p.confirmation_id), now_utc=now)
+        order = place_order(
+            db,
+            uid_with_order,
+            OrderPlaceRequest(confirmation_id=p.confirmation_id),
+            is_eval=False,
+            caller_channel="web_human",
+            now_utc=now,
+        )
 
         # Second user has cart + preview + unused confirmation, but NO placed order
         mutate_cart(
             db, uid_without_order, CartMutationRequest(dish_id="D_FAST", quantity=1, mutation_id="m-a2"), now_utc=now
         )
-        p_unused = preview_order(db, uid_without_order, now_utc=now)
+        p_unused = preview_order(
+            db, uid_without_order, is_eval=False, approval_channel="web_human", now_utc=now
+        )
         assert p_unused.confirmation_id is not None
 
     with pg4_factory() as db:
@@ -410,9 +448,16 @@ def test_pg4_cart_deletion_blocked_when_order_exists(pg4_factory):
         )
         cart = db.execute(select(Cart).where(Cart.user_id == uid)).scalar_one()
         cart_id = cart.id
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is not None
-        order = place_order(db, uid, OrderPlaceRequest(confirmation_id=p.confirmation_id), now_utc=now)
+        order = place_order(
+            db,
+            uid,
+            OrderPlaceRequest(confirmation_id=p.confirmation_id),
+            is_eval=False,
+            caller_channel="web_human",
+            now_utc=now,
+        )
 
     with pg4_factory() as db:
         with pytest.raises(IntegrityError):
@@ -439,7 +484,7 @@ def test_pg4_abandoned_cart_deletion_cascades_cleanly(pg4_factory):
         )
         cart = db.execute(select(Cart).where(Cart.user_id == uid)).scalar_one()
         cart_id = cart.id
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is not None
 
         db.execute(text("DELETE FROM carts WHERE id = :cid"), {"cid": cart_id})
@@ -466,7 +511,7 @@ def test_pg4_preview_expiry_rejects_acknowledgement(pg4_factory):
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_FAST", quantity=1, mutation_id="m-d1"), now_utc=now
         )
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is None
         assert p.budget_exceeded is True
 
@@ -476,6 +521,8 @@ def test_pg4_preview_expiry_rejects_acknowledgement(pg4_factory):
                 uid,
                 p.preview_session_id,
                 OrderPreviewAcknowledgeRequest(acknowledge_budget_exceeded=True),
+                is_eval=False,
+                approval_channel="web_human",
                 now_utc=now + timedelta(minutes=6),
             )
         assert exc.value.code == "PREVIEW_EXPIRED"
@@ -495,7 +542,7 @@ def test_pg4_confirmation_expiry_rejects_placement(pg4_factory):
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_FAST", quantity=2, mutation_id="m-e1"), now_utc=now
         )
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is not None
 
         with pytest.raises(OrderServiceError) as exc:
@@ -503,6 +550,8 @@ def test_pg4_confirmation_expiry_rejects_placement(pg4_factory):
                 db,
                 uid,
                 OrderPlaceRequest(confirmation_id=p.confirmation_id),
+                is_eval=False,
+                caller_channel="web_human",
                 now_utc=now + timedelta(minutes=6),
             )
         assert exc.value.code == "CONFIRMATION_EXPIRED"
@@ -527,14 +576,16 @@ def test_pg4_placement_rollback_on_order_item_failure(pg4_factory):
         mutate_cart(
             db, uid, CartMutationRequest(dish_id="D_FAST", quantity=2, mutation_id="m-f1"), now_utc=now
         )
-        p = preview_order(db, uid, now_utc=now)
+        p = preview_order(db, uid, is_eval=False, approval_channel="web_human", now_utc=now)
         assert p.confirmation_id is not None
 
         # Unrelated user's active confirmation must remain completely untouched
         mutate_cart(
             db, other_uid, CartMutationRequest(dish_id="D_FAST", quantity=1, mutation_id="m-f2"), now_utc=now
         )
-        p_other = preview_order(db, other_uid, now_utc=now)
+        p_other = preview_order(
+            db, other_uid, is_eval=False, approval_channel="web_human", now_utc=now
+        )
         assert p_other.confirmation_id is not None
 
     def _boom(session, flush_context, instances):
@@ -546,7 +597,14 @@ def test_pg4_placement_rollback_on_order_item_failure(pg4_factory):
     try:
         with pg4_factory() as db:
             with pytest.raises(RuntimeError, match="injected OrderItem failure"):
-                place_order(db, uid, OrderPlaceRequest(confirmation_id=p.confirmation_id), now_utc=now)
+                place_order(
+                    db,
+                    uid,
+                    OrderPlaceRequest(confirmation_id=p.confirmation_id),
+                    is_eval=False,
+                    caller_channel="web_human",
+                    now_utc=now,
+                )
     finally:
         event.remove(Session, "before_flush", _boom)
 
@@ -582,7 +640,9 @@ def test_pg4_concurrent_preview_vs_cart_mutation(pg4_factory):
     def _do_preview():
         with pg4_factory() as db:
             barrier.wait()
-            return preview_order(db, uid, now_utc=now)
+            return preview_order(
+                db, uid, is_eval=False, approval_channel="web_human", now_utc=now
+            )
 
     def _do_mutate():
         with pg4_factory() as db:
@@ -609,7 +669,14 @@ def test_pg4_concurrent_preview_vs_cart_mutation(pg4_factory):
             assert prev_res.subtotal_paise == 40000
             assert prev_res.total_paise == 43000
             assert ps.invalidated_at is None
-            order = place_order(db, uid, OrderPlaceRequest(confirmation_id=prev_res.confirmation_id), now_utc=now)
+            order = place_order(
+                db,
+                uid,
+                OrderPlaceRequest(confirmation_id=prev_res.confirmation_id),
+                is_eval=False,
+                caller_channel="web_human",
+                now_utc=now,
+            )
             assert order.total_paise == 43000
         else:
             # Preview committed first (version 1), mutate invalidated it when advancing to version 2
@@ -617,6 +684,13 @@ def test_pg4_concurrent_preview_vs_cart_mutation(pg4_factory):
             assert prev_res.subtotal_paise == 20000
             assert ps.invalidated_at is not None
             with pytest.raises(OrderServiceError) as exc:
-                place_order(db, uid, OrderPlaceRequest(confirmation_id=prev_res.confirmation_id), now_utc=now)
+                place_order(
+                    db,
+                    uid,
+                    OrderPlaceRequest(confirmation_id=prev_res.confirmation_id),
+                    is_eval=False,
+                    caller_channel="web_human",
+                    now_utc=now,
+                )
             assert exc.value.code in ("CONFIRMATION_INVALIDATED", "CONFIRMATION_STALE")
 

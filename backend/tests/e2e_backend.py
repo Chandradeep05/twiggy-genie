@@ -291,7 +291,7 @@ def _seed_isolated_e2e_db(factory) -> None:
 def build_e2e_app():
     # Hard safety gate: abort immediately if pointed at any non-local / non-_test DB.
     _assert_isolated_test_database(E2E_DB_URL)
-    _run_alembic("0005_phase6_conversations", "upgrade", E2E_DB_URL)
+    _run_alembic("head", "upgrade", E2E_DB_URL)
 
     engine = create_engine(
         E2E_DB_URL,

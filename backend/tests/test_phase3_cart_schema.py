@@ -163,7 +163,7 @@ def test_phase3_cart_migration_live_isolated_postgres():
     url = _get_test_db_url()
     assert url is not None
     _assert_isolated_test_database(url)
-    _run_alembic("0002_phase3_carts", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
 
     engine = create_engine(url, pool_pre_ping=True, connect_args={"prepare_threshold": None})
     try:

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
@@ -16,6 +19,36 @@ CITY_FALLBACK_TRAVEL_MINUTES = 20
 
 ETABasis = Literal["coordinate_estimate", "city_estimate"]
 DEFAULT_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+# Optional evaluation-only clock override (strictly None in production).
+_eval_clock_override_utc: ContextVar[datetime | None] = ContextVar(
+    "twiggy_eval_clock_override_utc", default=None
+)
+
+
+@contextmanager
+def override_eval_clock(now_utc: datetime) -> Iterator[datetime]:
+    """Temporarily override the reference UTC clock for operating-hours evaluation.
+
+    Rejects naive datetimes (missing ``tzinfo`` or ``utcoffset() is None``) so
+    callers must supply an explicit timezone. Always restores the prior ContextVar
+    value on exit, exception, or cancellation.
+    """
+    if not isinstance(now_utc, datetime):
+        raise TypeError("Evaluation clock override must be a timezone-aware datetime.")
+    if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+        raise ValueError("Evaluation clock override must be a timezone-aware datetime.")
+    normalized = now_utc.astimezone(UTC)
+    token = _eval_clock_override_utc.set(normalized)
+    try:
+        yield normalized
+    finally:
+        _eval_clock_override_utc.reset(token)
+
+
+def get_effective_eval_clock_utc() -> datetime | None:
+    """Return the active evaluation clock override in UTC, or None in production."""
+    return _eval_clock_override_utc.get()
 
 
 @dataclass(frozen=True)
@@ -94,6 +127,10 @@ def calculate_eta(
     )
 
 
+def _now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
 def is_restaurant_open_at(
     is_open_flag: bool,
     opens_at_minute: int,
@@ -112,7 +149,9 @@ def is_restaurant_open_at(
     if not is_open_flag:
         return False
 
-    utc_dt = now_utc or datetime.now(timezone.utc)
+    utc_dt = now_utc if now_utc is not None else _eval_clock_override_utc.get()
+    if utc_dt is None:
+        utc_dt = _now_utc()
     if utc_dt.tzinfo is None:
         utc_dt = utc_dt.replace(tzinfo=timezone.utc)
     tz = DEFAULT_TIMEZONE if tz_name == "Asia/Kolkata" else ZoneInfo(tz_name)

@@ -166,3 +166,166 @@ def test_order_routes_safe_500_and_openapi_paths():
     assert "get" in paths["/api/orders"]
     assert "get" in paths["/api/orders/{order_id}"]
     assert "post" in paths["/api/orders/{order_id}/cancel"]
+
+
+def test_order_service_requires_explicit_approval_context():
+    from app.services.order_service import (
+        _issue_confirmation,
+        acknowledge_preview,
+        place_order,
+        preview_order,
+    )
+
+    uid = uuid.uuid4()
+    pid = uuid.uuid4()
+    cid = uuid.uuid4()
+    fake_db = MagicMock()
+    now = datetime(2026, 5, 1, 10, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(TypeError, match="approval_channel"):
+        _issue_confirmation(fake_db, MagicMock(), now)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="approval_channel"):
+        preview_order(fake_db, uid, is_eval=False)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="approval_channel"):
+        acknowledge_preview(
+            fake_db, uid, pid, OrderPreviewAcknowledgeRequest(), is_eval=False
+        )  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="caller_channel"):
+        place_order(
+            fake_db, uid, OrderPlaceRequest(confirmation_id=cid), is_eval=False
+        )  # type: ignore[call-arg]
+    assert fake_db.execute.call_count == 0
+
+
+@pytest.mark.parametrize("bad_channel", ["eval_mcp", "mcp", ""])
+def test_order_service_rejects_non_eval_invalid_channels_before_db(bad_channel: str):
+    from app.services.order_service import acknowledge_preview, place_order, preview_order
+
+    uid = uuid.uuid4()
+    pid = uuid.uuid4()
+    cid = uuid.uuid4()
+    fake_db = MagicMock()
+
+    with pytest.raises(OrderServiceError) as exc_prev:
+        preview_order(fake_db, uid, is_eval=False, approval_channel=bad_channel)
+    assert exc_prev.value.http_status == 403
+    assert exc_prev.value.code == "HUMAN_APPROVAL_REQUIRED"
+
+    with pytest.raises(OrderServiceError) as exc_ack:
+        acknowledge_preview(
+            fake_db,
+            uid,
+            pid,
+            OrderPreviewAcknowledgeRequest(acknowledge_budget_exceeded=True),
+            is_eval=False,
+            approval_channel=bad_channel,
+        )
+    assert exc_ack.value.http_status == 403
+    assert exc_ack.value.code == "HUMAN_APPROVAL_REQUIRED"
+
+    with pytest.raises(OrderServiceError) as exc_place:
+        place_order(
+            fake_db,
+            uid,
+            OrderPlaceRequest(confirmation_id=cid),
+            is_eval=False,
+            caller_channel=bad_channel,
+        )
+    assert exc_place.value.http_status == 403
+    assert exc_place.value.code == "HUMAN_APPROVAL_REQUIRED"
+
+    assert fake_db.execute.call_count == 0
+
+
+def test_order_routes_pass_explicit_channels_for_jwt_eval_and_mcp_tokens():
+    from app.api import routes_orders
+    from app.auth.dependencies import AuthenticatedUser, get_current_user
+
+    uid = uuid.uuid4()
+    pid = uuid.uuid4()
+    cid = uuid.uuid4()
+    cases = [
+        (AuthenticatedUser(uid, "supabase_jwt", is_eval=False), False, "web_human", "web_human"),
+        (AuthenticatedUser(uid, "opaque_token", is_eval=True), True, "eval_mcp", "eval_mcp"),
+        (AuthenticatedUser(uid, "opaque_token", is_eval=False), False, "pending", "mcp"),
+    ]
+
+    for auth_user, exp_eval, exp_prev_ch, exp_action_ch in cases:
+        app, _ = _build_client(authed=True)
+        app.dependency_overrides[get_current_user] = lambda u=auth_user: u
+        with (
+            patch("app.api.routes_orders.preview_order", return_value=_dummy_preview_dict(pid)) as p_prev,
+            patch("app.api.routes_orders.acknowledge_preview", return_value=_dummy_preview_dict(pid)) as p_ack,
+            patch("app.api.routes_orders.place_order", return_value=_dummy_order_dict(cid)) as p_place,
+        ):
+            # Call route handlers directly to verify exact forwarded kwargs cleanly
+            fake_db = MagicMock()
+            routes_orders.post_order_preview(user=auth_user, db=fake_db)
+            routes_orders.post_order_preview_acknowledge(
+                preview_session_id=pid,
+                payload=OrderPreviewAcknowledgeRequest(),
+                user=auth_user,
+                db=fake_db,
+            )
+            routes_orders.post_order_confirm(
+                payload=OrderPlaceRequest(confirmation_id=cid),
+                user=auth_user,
+                db=fake_db,
+            )
+            assert p_prev.call_args.kwargs["is_eval"] is exp_eval
+            assert p_prev.call_args.kwargs["approval_channel"] == exp_prev_ch
+            assert p_ack.call_args.kwargs["is_eval"] is exp_eval
+            assert p_ack.call_args.kwargs["approval_channel"] == exp_action_ch
+            assert p_place.call_args.kwargs["is_eval"] is exp_eval
+            assert p_place.call_args.kwargs["caller_channel"] == exp_action_ch
+
+
+def _dummy_preview_dict(pid: uuid.UUID) -> MagicMock:
+    m = MagicMock()
+    m.preview_session_id = pid
+    return m
+
+
+def _dummy_order_dict(cid: uuid.UUID) -> MagicMock:
+    m = MagicMock()
+    m.id = cid
+    return m
+
+
+def test_genie_preview_passes_pending_and_blocks_place_order():
+    from app.ai.tool_registry import execute_genie_tool
+
+    uid = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    turn_id = uuid.uuid4()
+    fake_db = MagicMock()
+
+    mock_preview = MagicMock()
+    mock_preview.model_dump.return_value = {"approval_channel": "pending", "confirmation_id": None}
+    with patch("app.ai.tool_registry.order_preview_order", return_value=mock_preview) as p_prev:
+        res = execute_genie_tool(
+            fake_db,
+            user_id=uid,
+            conversation_id=conv_id,
+            turn_id=turn_id,
+            tool_call_index=0,
+            tool_call_id="tc_0",
+            tool_name="preview_order",
+            arguments={},
+        )
+    assert res.is_error is False
+    assert p_prev.call_args.kwargs["is_eval"] is False
+    assert p_prev.call_args.kwargs["approval_channel"] == "pending"
+
+    blocked = execute_genie_tool(
+        fake_db,
+        user_id=uid,
+        conversation_id=conv_id,
+        turn_id=turn_id,
+        tool_call_index=1,
+        tool_call_id="tc_1",
+        tool_name="place_order",
+        arguments={"confirmation_id": str(uuid.uuid4())},
+    )
+    assert blocked.is_error is True
+    assert blocked.error_code == "TOOL_NOT_ALLOWED"

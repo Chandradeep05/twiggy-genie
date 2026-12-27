@@ -55,10 +55,16 @@ from app.services.cart_service import (
     _fetch_restaurant_safe,
     _lock_cart_items,
     invalidate_cart_previews_and_confirmations,
+    record_session_safety_constraints,
 )
 from app.services.eta_service import calculate_eta, is_restaurant_open_at
 from app.services.profile_service import get_profile_for_user
-from app.services.safety_service import check_dish_allergens, is_diet_compatible
+from app.services.safety_service import (
+    check_dish_allergens,
+    is_diet_compatible,
+    merge_allergens,
+    merge_strictest_diet,
+)
 
 PREVIEW_TTL_MINUTES = 5
 CONFIRMATION_TTL_MINUTES = 5
@@ -178,7 +184,7 @@ def _validate_cart_for_checkout(
         d.id: d
         for d in db.execute(select(Dish).where(Dish.id.in_(dish_ids))).scalars().all()
     }
-    user_diet, user_allergens, has_allergens = _effective_profile_safety(profile)
+    user_diet, user_allergens, has_allergens = _effective_profile_safety(profile, cart)
 
     preview_items: list[OrderPreviewItemResponse] = []
     subtotal_paise = 0
@@ -310,6 +316,9 @@ def _build_preview_response(
         required_acknowledgements=required,
         price_drift_detected=price_drift,
         cross_contamination_warning=cross_contam,
+        approval_channel=session_row.approval_channel,
+        delivery_address=session_row.delivery_address_snapshot,
+        delivery_city=session_row.delivery_city_snapshot,
         warnings=warnings,
         expires_at=session_row.expires_at,
     )
@@ -319,6 +328,9 @@ def _issue_confirmation(
     db: Session,
     session_row: OrderPreviewSession,
     now: datetime,
+    *,
+    approval_channel: str,
+    approved_at: Optional[datetime] = None,
 ) -> Confirmation:
     conf = Confirmation(
         id=uuid.uuid4(),
@@ -337,6 +349,10 @@ def _issue_confirmation(
         eta_basis=session_row.eta_basis,
         budget_acknowledged=session_row.budget_acknowledged,
         high_value_acknowledged=session_row.high_value_acknowledged,
+        approval_channel=approval_channel,
+        approved_at=approved_at,
+        delivery_address_snapshot=session_row.delivery_address_snapshot,
+        delivery_city_snapshot=session_row.delivery_city_snapshot,
         created_at=now,
         expires_at=now + timedelta(minutes=CONFIRMATION_TTL_MINUTES),
     )
@@ -389,14 +405,34 @@ def _to_order_response(order: Order, items: list[OrderItem], now: datetime) -> O
     )
 
 
+def _normalized_address(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def preview_order(
     db: Session,
     user_id: uuid.UUID,
     *,
+    approval_channel: str,
     now_utc: Optional[datetime] = None,
+    is_eval: bool = False,
+    extra_diet: Optional[str] = None,
+    extra_allergens: Optional[list[str]] = None,
 ) -> OrderPreviewResponse:
     """Validate cart, replace prior previews/confirmations, and issue confirmation if eligible."""
+    if not is_eval and approval_channel not in ("web_human", "pending"):
+        raise OrderServiceError(
+            "HUMAN_APPROVAL_REQUIRED",
+            "Real user previews cannot claim evaluation or non-human approval channels.",
+            http_status=403,
+        )
     now = _utcnow(now_utc)
+    req_diet = merge_strictest_diet(extra_diet)
+    req_allergens = merge_allergens(extra_allergens)
+    constraints_tightened = bool(req_diet is not None or req_allergens)
     try:
         cart = db.execute(
             select(Cart).where(Cart.user_id == user_id).with_for_update()
@@ -408,7 +444,31 @@ def preview_order(
         if not items:
             raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
 
+        # Persist any stricter constraints supplied at preview time monotonically.
+        if req_diet is not None or req_allergens:
+            new_diet = merge_strictest_diet(cart.active_diet, req_diet)
+            new_allergens = merge_allergens(list(cart.active_allergens or []), req_allergens)
+            if new_diet != cart.active_diet or set(new_allergens) != set(cart.active_allergens or []):
+                cart.active_diet = new_diet
+                cart.active_allergens = new_allergens
+                db.flush()
+            else:
+                constraints_tightened = False
+        else:
+            constraints_tightened = False
+
         profile = get_profile_for_user(db, user_id)
+        addr = _normalized_address(profile.delivery_address if profile else None)
+        city = _normalized_address(profile.city if profile else None)
+
+        # Real human accounts MUST have a saved delivery address before checkout preview.
+        if not is_eval and addr is None:
+            raise OrderServiceError(
+                "DELIVERY_ADDRESS_REQUIRED",
+                "A saved delivery address is required before previewing or placing an order.",
+                http_status=422,
+            )
+
         (
             rest,
             preview_items,
@@ -427,6 +487,13 @@ def preview_order(
         effective_budget = profile.default_budget_paise if profile else None
         budget_exceeded = effective_budget is not None and total_paise > effective_budget
         high_value_required = total_paise > HIGH_VALUE_THRESHOLD_PAISE
+
+        session_channel = "eval_mcp" if is_eval else approval_channel
+        if session_channel == "pending" and not is_eval:
+            warnings.append(
+                "Human approval required: open Review & Confirm Order in the Twiggy Genie web app "
+                "to approve and place this order."
+            )
 
         session_row = OrderPreviewSession(
             id=uuid.uuid4(),
@@ -447,6 +514,10 @@ def preview_order(
             high_value_required=high_value_required,
             budget_acknowledged=False,
             high_value_acknowledged=False,
+            approval_channel=session_channel,
+            approved_at=now if session_channel in ("web_human", "eval_mcp") else None,
+            delivery_address_snapshot=addr,
+            delivery_city_snapshot=city,
             created_at=now,
             expires_at=now + timedelta(minutes=PREVIEW_TTL_MINUTES),
         )
@@ -454,8 +525,19 @@ def preview_order(
         db.flush()
 
         confirmation_id: Optional[uuid.UUID] = None
-        if not budget_exceeded and not high_value_required:
-            confirmation_id = _issue_confirmation(db, session_row, now).id
+        can_issue = (
+            not budget_exceeded
+            and not high_value_required
+            and (is_eval or session_channel == "web_human")
+        )
+        if can_issue:
+            confirmation_id = _issue_confirmation(
+                db,
+                session_row,
+                now,
+                approval_channel=session_channel,
+                approved_at=now,
+            ).id
 
         db.commit()
         return _build_preview_response(
@@ -470,6 +552,11 @@ def preview_order(
         )
     except OrderServiceError:
         db.rollback()
+        # Preserve newly declared safety constraints atomically even when preview fails.
+        if constraints_tightened:
+            record_session_safety_constraints(
+                db, user_id, diet=req_diet, allergens=req_allergens
+            )
         raise
     except Exception:
         db.rollback()
@@ -482,9 +569,17 @@ def acknowledge_preview(
     preview_session_id: uuid.UUID,
     req: OrderPreviewAcknowledgeRequest,
     *,
+    approval_channel: str,
     now_utc: Optional[datetime] = None,
+    is_eval: bool = False,
 ) -> OrderPreviewResponse:
     """Record explicit independent acknowledgement(s) on a preview session."""
+    if not is_eval and approval_channel != "web_human":
+        raise OrderServiceError(
+            "HUMAN_APPROVAL_REQUIRED",
+            "Real user acknowledgements must be submitted through the authenticated web interface.",
+            http_status=403,
+        )
     now = _utcnow(now_utc)
     try:
         # Lock order: carts -> cart_items -> order_preview_sessions
@@ -521,6 +616,23 @@ def acknowledge_preview(
             )
 
         profile = get_profile_for_user(db, user_id)
+        addr = _normalized_address(profile.delivery_address if profile else None)
+        if not is_eval:
+            if addr is None:
+                raise OrderServiceError(
+                    "DELIVERY_ADDRESS_REQUIRED",
+                    "A saved delivery address is required before acknowledging or placing an order.",
+                    http_status=422,
+                )
+            if addr != _normalized_address(session_row.delivery_address_snapshot):
+                session_row.invalidated_at = now
+                db.commit()
+                raise OrderServiceError(
+                    "PREVIEW_STALE",
+                    "Delivery address changed since preview. Please request a fresh preview.",
+                    http_status=409,
+                )
+
         (
             rest,
             preview_items,
@@ -547,6 +659,9 @@ def acknowledge_preview(
             session_row.budget_acknowledged = True
         if req.acknowledge_high_value and session_row.high_value_required:
             session_row.high_value_acknowledged = True
+        effective_channel = "eval_mcp" if is_eval else "web_human"
+        session_row.approval_channel = effective_channel
+        session_row.approved_at = now
 
         all_satisfied = (
             (not session_row.budget_exceeded or session_row.budget_acknowledged)
@@ -566,7 +681,13 @@ def acknowledge_preview(
             if existing_conf is not None and _utcnow(existing_conf.expires_at) > now:
                 confirmation_id = existing_conf.id
             else:
-                confirmation_id = _issue_confirmation(db, session_row, now).id
+                confirmation_id = _issue_confirmation(
+                    db,
+                    session_row,
+                    now,
+                    approval_channel=effective_channel,
+                    approved_at=now,
+                ).id
 
         db.commit()
         return _build_preview_response(
@@ -592,9 +713,17 @@ def place_order(
     user_id: uuid.UUID,
     req: OrderPlaceRequest,
     *,
+    caller_channel: str,
     now_utc: Optional[datetime] = None,
+    is_eval: bool = False,
 ) -> OrderResponse:
     """Atomically place an order locked strictly in carts -> cart_items -> confirmations order."""
+    if not is_eval and caller_channel != "web_human":
+        raise OrderServiceError(
+            "HUMAN_APPROVAL_REQUIRED",
+            "Real user orders must be confirmed through the authenticated web interface.",
+            http_status=403,
+        )
     now = _utcnow(now_utc)
     try:
         cart = db.execute(
@@ -648,6 +777,27 @@ def place_order(
             )
 
         profile = get_profile_for_user(db, user_id)
+        addr = _normalized_address(profile.delivery_address if profile else None)
+        if not is_eval:
+            if conf.approval_channel != "web_human" or conf.approved_at is None:
+                raise OrderServiceError(
+                    "HUMAN_APPROVAL_REQUIRED",
+                    "This confirmation has not been approved through the authenticated web interface.",
+                    http_status=403,
+                )
+            if addr is None:
+                raise OrderServiceError(
+                    "DELIVERY_ADDRESS_REQUIRED",
+                    "A saved delivery address is required before placing an order.",
+                    http_status=422,
+                )
+            if addr != _normalized_address(conf.delivery_address_snapshot):
+                raise OrderServiceError(
+                    "CONFIRMATION_STALE",
+                    "Delivery address changed since confirmation. Please request a fresh preview.",
+                    http_status=409,
+                )
+
         (
             rest,
             preview_items,
@@ -671,6 +821,18 @@ def place_order(
                 http_status=409,
             )
 
+        effective_budget = profile.default_budget_paise if profile else None
+        if (
+            effective_budget is not None
+            and total_paise > effective_budget
+            and not conf.budget_acknowledged
+        ):
+            raise OrderServiceError(
+                "CONFIRMATION_STALE",
+                "Order total now exceeds your budget without acknowledgement. Please request a fresh preview.",
+                http_status=409,
+            )
+
         order = Order(
             id=uuid.uuid4(),
             order_number=_generate_order_number(now),
@@ -687,8 +849,8 @@ def place_order(
             prep_minutes=prep_minutes,
             eta_minutes=eta.eta_minutes,
             eta_basis=eta.eta_basis,
-            delivery_address_snapshot=profile.delivery_address if profile else None,
-            delivery_city_snapshot=profile.city if profile else None,
+            delivery_address_snapshot=conf.delivery_address_snapshot if not is_eval else addr,
+            delivery_city_snapshot=conf.delivery_city_snapshot if not is_eval else (profile.city if profile else None),
             customer_instructions=req.customer_instructions,
             placed_at=now,
         )

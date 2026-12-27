@@ -186,7 +186,7 @@ def wp1_pg_engine():
     if not url:
         pytest.skip("BLOCKED: TEST_DATABASE_URL not configured.")
     _assert_isolated_test_database(url)
-    _run_alembic("0005_phase6_conversations", "upgrade", url)
+    _run_alembic("head", "upgrade", url)
     engine = create_engine(
         url,
         pool_pre_ping=True,
