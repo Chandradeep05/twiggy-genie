@@ -98,6 +98,11 @@ def test_alembic_0002_revision_chain_and_offline_sql():
     assert callable(mod.upgrade)
     assert callable(mod.downgrade)
 
+    offline_env = {
+        **os.environ,
+        "MIGRATION_DATABASE_URL": os.environ.get("MIGRATION_DATABASE_URL")
+        or "postgresql+psycopg://offline:offline@127.0.0.1:5439/offline_sql",
+    }
     up = subprocess.run(
         [
             sys.executable,
@@ -108,6 +113,7 @@ def test_alembic_0002_revision_chain_and_offline_sql():
             "--sql",
         ],
         cwd=BACKEND_ROOT,
+        env=offline_env,
         capture_output=True,
         text=True,
         check=False,
@@ -135,6 +141,7 @@ def test_alembic_0002_revision_chain_and_offline_sql():
             "--sql",
         ],
         cwd=BACKEND_ROOT,
+        env=offline_env,
         capture_output=True,
         text=True,
         check=False,

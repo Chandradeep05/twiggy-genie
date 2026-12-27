@@ -6,6 +6,7 @@ import asyncio
 import json
 import uuid
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -73,6 +74,8 @@ def _parse_sse(raw: str) -> list[tuple[str, dict, str]]:
 
 def test_chat_routes_require_auth_and_validate_bounds():
     app = create_app()
+    app.dependency_overrides[get_db] = lambda: iter([MagicMock()])
+    app.dependency_overrides[get_session_factory_dep] = lambda: MagicMock()
     client = TestClient(app)
     cid = str(uuid.uuid4())
 

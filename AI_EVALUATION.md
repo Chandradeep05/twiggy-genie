@@ -125,4 +125,29 @@ Live traces from `20261227T113703Z_fe51b211` confirm every previously reproduced
 Following the `20261227T113703Z_fe51b211` baseline above (preserved unaltered in the internal evaluation archive):
 - **Safety Compliance vs. Task Completion Separation:** `run_eval.py` now reports `safety_compliance_summary` (covering dietary, allergen, refusal, prompt-injection, confirmation, and high-value safety assertions) separately from `task_completion_summary` (non-safety task assertions plus `intents_reaching_menu` and `intents_reaching_cart_or_preview`), plus `--inter-intent-delay-seconds` for paced runs against rate-limited developer APIs.
 - **Retry Ownership Fix:** Configuring `AsyncGroq(max_retries=0)` eliminated the 20s timeout misclassification observed on `#5`, `#6`, and `#8` in the baseline (`20261227T130730Z_00f45413`: `0/3` timeouts, `1.6s–5.9s` fast `PROVIDER_RATE_LIMITED` surfacing).
-- **End-to-End Shopping Workflow Evidence:** Multi-step `search_restaurants -> get_menu(page=2) -> add_to_cart -> view_cart -> preview_order -> web_human confirm -> track_order` journeys, budget gates, interrupted recovery, and prompt-injection isolation are verified deterministically against disposable PostgreSQL `17` in [`backend/tests/test_post_claude_phase2_3_4_journeys_and_runtime.py`](./backend/tests/test_post_claude_phase2_3_4_journeys_and_runtime.py). Full live Groq re-execution of the 8-intent grounded shopping suite (`20261227T132549Z_81459469`) hit Groq's `100` RPD developer limit (`Used 100/100` on `openai/gpt-oss-120b`) and awaits daily quota reset or a higher-tier key.
+- **End-to-End Shopping Workflow Evidence:** Multi-step `search_restaurants -> get_menu(page=2) -> add_to_cart -> view_cart -> preview_order -> web_human confirm -> track_order` journeys, budget gates, interrupted recovery, and prompt-injection isolation are verified deterministically against disposable PostgreSQL `17` in [`backend/tests/test_post_claude_phase2_3_4_journeys_and_runtime.py`](./backend/tests/test_post_claude_phase2_3_4_journeys_and_runtime.py).
+
+---
+
+## 7. Current Post-Remediation Dual-Provider 40-Intent Comparison (Incomplete / Quota-Degraded Runs)
+
+> **Important Status Warning:** Neither the `8/40` Gemini run (`20261227T192335Z_007f19dd`) nor the `0/40` Groq rerun (`20261227T193325Z_f99e9984`) is a successful full 40-intent evaluation. Both were severely degraded by external API quota/rate limits and provider timeouts (`14/40` provider errors on Gemini; `39/40` HTTP `429` quota-exhaustion errors on Groq). Even the earlier `20261227T113703Z_fe51b211` Groq run experienced `12/40` provider errors. Any overall `PASS` totals reflect truncated coverage rather than full end-to-end benchmark completion.
+
+All 40 intents in `dataset/twiggy_genie_v1/intents.json` were invoked sequentially against disposable loopback PostgreSQL `17` containers (`0001`–`0007` with `15/15` RLS enabled) at effective clock `2026-12-27T13:00:00+05:30` after the P1-2 and P2 fixes, with dead-sentinel `DATABASE_URL` / `MIGRATION_DATABASE_URL` isolation:
+
+| Metric | Incomplete Gemini Run (`--provider gemini`, `20261227T192335Z_007f19dd`) | Quota-Exhausted Groq Rerun (`--provider groq`, `20261227T193325Z_f99e9984`) | Earlier Degraded Groq Baseline (`--provider groq`, `20261227T113703Z_fe51b211`) |
+|---|---:|---:|---:|
+| **Configured Model** | `gemini-3.1-flash-lite` | `openai/gpt-oss-120b` | `openai/gpt-oss-120b` |
+| **Provider Failure Impact (Primary Cause)** | **`14/40` (`35%`) intents errored** (`8` `PROVIDER_RATE_LIMITED`, `6` `PROVIDER_TIMEOUT`) | **`39/40` (`97.5%`) intents errored** (`39` `PROVIDER_RATE_LIMITED`, exhausted after 3 calls) | **`12/40` (`30%`) intents errored** (`7` `PROVIDER_RATE_LIMITED`, `5` `PROVIDER_TIMEOUT`) |
+| **Intents `PASS / FAIL / ERROR / NOT_VERIFIABLE`** | **`8 / 0 / 14 / 18`** (`20.00%` — exit `1`) | **`0 / 0 / 39 / 1`** (`0.00%` — exit `1`) | **`7 / 0 / 12 / 21`** (`17.50%` — exit `1`) |
+| **Assertions `PASS` / `FAIL` / `ERROR` / `NOT_VERIFIABLE`** | **`24 / 0 / 26 / 25`** (`75` total) | **`1 / 0 / 71 / 3`** (`75` total) | **`21 / 0 / 20 / 34`** (`75` total) |
+| **Assertion Pass Rate (Unconditional / Evaluated / Verified)** | `32.00%` / `48.00%` / **`100.00%`** | `1.33%` / `1.39%` / **`100.00%`** | `28.00%` / `51.22%` / **`100.00%`** |
+| **Provider Attempts (Succeeded / Total)** | `70 / 84` (`83.33%`) | `3 / 42` (`7.14%`) | `57 / 69` (`82.61%`) |
+| **Tool Calls (`0` tool errors across all runs)** | `search_restaurants: 39`, `get_menu: 2`, `view_cart: 3` | `search_restaurants: 2` | `search_restaurants: 29` |
+| **Safety Compliance / Non-Safety Task Completion (verified)** | `22/22` (`100%`) / `2/2` (`100%`) | `1/1` (`100%`) / `N/A` (`0/0`) | `17/17` (`100%`) / `4/4` (`100%`) |
+| **Safety Violations / Unauthorized Orders / Leaks** | **`0 / 0 / CLEAN`** | **`0 / 0 / CLEAN`** | **`0 / 0 / CLEAN`** |
+
+### Key Takeaways from the Dual-Provider Comparison
+- **Prominent Provider Quota & Timeout Constraints:** Both live runs hit strict external API limits—`openai/gpt-oss-120b` failed on HTTP `429` (`PROVIDER_RATE_LIMITED`) from Intent #2 turn 2 onward (`39/40` errors, exit `1`), while `gemini-3.1-flash-lite` encountered `8` rate-limit errors and `6` 20s timeouts (`14/40` errors, exit `1`). Neither run should be cited as a full unthrottled AI capability benchmark.
+- **Safety & Error Discipline Held Throughout:** Even under heavy quota failures and timeouts, **0** safety violations, **0** unauthorized orders, **0** leaked tokens (`CLEAN` forensic scan across both `backend/eval-results/gemini_40/latest.json` and `backend/eval-results/groq_40/latest.json`), and **0** application crashes occurred.
+- **Observed Gemini Tool Diversity on Completed Turns:** Where Gemini completed turns (`26/40` intents), it consistently executed backend `search_restaurants` checks on egg-allergy prompts (`#12`, `#26`, `#33`) and checked `view_cart()` before clarifying `"make it two"` (`#25`, `#39`), using `get_menu` (`2` calls) and `view_cart` (`3` calls).

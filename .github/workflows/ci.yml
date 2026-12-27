@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "phase-0/foundation"]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run Ruff core lint
+        run: >
+          python -m ruff check --isolated --select E4,E7,E9,F,B012
+          app
+          tests/test_phase0_foundation.py
+          tests/test_phase1_foundation.py
+          tests/test_task2_p0_safety_and_cors.py
+          tests/test_task3_p1_stabilization.py
+          tests/test_task4_p1_p2_remediation.py
+          tests/test_wp_d2_eval_runner.py
+      - name: Run clean-clone non-destructive pytest
+        env:
+          DATABASE_URL: ""
+          TEST_DATABASE_URL: ""
+          MIGRATION_DATABASE_URL: ""
+        run: python -m pytest -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Unit tests
+        run: npm test
+      - name: Production build
+        env:
+          NEXT_PUBLIC_API_BASE_URL: "http://127.0.0.1:8000"
+          NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co"
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: "ci-placeholder-anon-key"
+        run: npm run build

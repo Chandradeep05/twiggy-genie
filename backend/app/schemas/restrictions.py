@@ -58,7 +58,7 @@ class PromoteRestrictionsRequest(BaseModel):
         description="Must be explicitly True to promote temporary restrictions into persistent Profile.",
     )
     promote_diet: bool = False
-    allergens: Optional[list[str]] = Field(default=None, max_length=20)
+    allergens: list[str] = Field(default_factory=list, max_length=20)
     conversation_id: Optional[uuid.UUID] = None
     clear_temporary_after_promote: bool = False
 

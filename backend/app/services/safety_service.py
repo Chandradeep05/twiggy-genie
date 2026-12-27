@@ -385,6 +385,11 @@ _NEGATED_DIET_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"\b(?:non[- ]?veg(?:etarian)?|veg(?:etarian)?|vegan|jain|eggetarian|(?:shuddh\s+)?shakahari)"
+        r"(?:\s+(?:khana|food|diet))?\s+(?:nahi+|nahin|nhi)(?:\s+hai|\s+hu|\s+hun|\s+hota|\s+khata|\s+khati)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"\b(?:don'?t|do\s+not|doesn'?t|does\s+not|no\s+longer)\s+"
         r"(?:need|want|eat|follow|require|keep\s+it|like|enjoy|care\s+for)\s+"
         r"(?:(?:a|an|any|strictly|strict|pure)\s+){0,2}"
@@ -438,16 +443,35 @@ _SUFFIX_TRIGGER_RE = re.compile(
 )
 
 _SYMPTOM_WORDS = (
-    r"(?:hives|rash(?:es)?|itching|swelling|throat\s+(?:tightness|itching|swelling)|"
+    r"(?:hives|rash(?:es)?|itching|swelling|swell(?:s|ing)?(?:\s+shut)?|"
+    r"(?:my\s+|a\s+)?throat\s+(?:tightness|itching|swelling|swell(?:s)?\s+shut|close(?:s)?(?:\s+up)?)|"
+    r"trouble\s+breathing|shortness\s+of\s+breath|"
     r"anaphylax\w*|allergic\s+reaction|stomach\s+(?:ache|pain|upset)|"
     r"khujli|sujan|soojan|pet\s+kharab|ultee|ulti)"
 )
 
 _SYMPTOM_CAUSE_RE = re.compile(
     rf"\b(?:(?:eating|having)\s+)?(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
-    rf"(?:give|gives|cause|causes|trigger|triggers|brings?\s+on)\s+(?:me\s+)?{_SYMPTOM_WORDS}\b"
+    rf"(?:give|gives|make|makes|cause|causes|trigger|triggers|brings?\s+on)\s+(?:(?:me|my)\s+)?{_SYMPTOM_WORDS}\b"
+    rf"|\b(?:i\s+|i'?ll\s+)?(?:get|have|experience|suffer\s+from|break\s+out\s+in)\s+{_SYMPTOM_WORDS}\s+"
+    rf"(?:from|when\s+(?:i\s+)?eat(?:ing)?|after\s+(?:eating|having)|if\s+i\s+eat)\s+(?P<r_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\b"
     rf"|\b(?:(?:eating|having)\s+)?(?P<h_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+(?:se|khane\s+se|peene\s+se)\s+[^,.;!?\n]{{0,40}}?{_SYMPTOM_WORDS}\b"
     rf"|\b{_SYMPTOM_WORDS}\s+(?:hot[ia]\s+hai|hote\s+hain)\s+(?:when\s+i\s+eat\s+|from\s+)?(?P<t_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})(?:\s+khane\s+se|\s+se)?\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_SYMPTOM_RE = re.compile(
+    rf"\b(?:do\s+not|don'?t|doesn'?t|does\s+not|never)\s+"
+    rf"(?:get|have|experience|suffer\s+from|break\s+out\s+in|give|make|cause|trigger)\b"
+    rf"[^,.;!?\n]{{0,60}}?{_SYMPTOM_WORDS}\b"
+    rf"(?:\s+(?:from|when\s+(?:i\s+)?eat(?:ing)?|after\s+(?:eating|having)|if\s+i\s+eat)\s+{_SUFFIX_ALLERGEN_LIST_RE.pattern}\b)?",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_SAFETY_CUE_RE = re.compile(
+    r"\b(?:allerg(?:y|ies|ic)|intoleran\w*|anaphylax\w*|hives|"
+    r"throat\s+(?:tightness|itching|swelling|swell\w*|feel\w*\s+weird|clos\w*)|"
+    r"sujan|soojan|khujli|ultee|ulti)\b",
     re.IGNORECASE,
 )
 
@@ -577,11 +601,109 @@ _UNSUPPORTED_STOP_WORDS: frozenset[str] = frozenset(
     }
 )
 
+_DEVANAGARI_TOKEN_MAP: tuple[tuple[str, str], ...] = (
+    ("मेरे दोस्त", "mere dost"),
+    ("मेरी दोस्त", "meri dost"),
+    ("मेरे भाई", "mere bhai"),
+    ("शुद्ध शाकाहारी", "shuddh shakahari"),
+    ("बिना प्याज और लहसुन", "bina pyaz aur lehsun"),
+    ("बिना प्याज़ और लहसुन", "bina pyaz aur lehsun"),
+    ("बिना प्याज लहसुन", "bina pyaz aur lehsun"),
+    ("बिना प्याज़ लहसुन", "bina pyaz aur lehsun"),
+    ("नॉन-वेज", "non-veg"),
+    ("नॉन वेज", "non-veg"),
+    ("मूंगफली", "moongfali"),
+    ("मुंगफली", "moongfali"),
+    ("पीनट्स", "peanuts"),
+    ("पीनट", "peanut"),
+    ("शाकाहारी", "shakahari"),
+    ("वेजिटेरियन", "vegetarian"),
+    ("काजू", "kaju"),
+    ("बादाम", "badam"),
+    ("पिस्ता", "pista"),
+    ("अखरोट", "akhrot"),
+    ("झींगा", "jhinga"),
+    ("सीफूड", "seafood"),
+    ("मछली", "fish"),
+    ("दूध", "doodh"),
+    ("पनीर", "paneer"),
+    ("दही", "dahi"),
+    ("घी", "ghee"),
+    ("मक्खन", "makkhan"),
+    ("डेयरी", "dairy"),
+    ("गेहूं", "gehun"),
+    ("गेहूँ", "gehun"),
+    ("मैदा", "maida"),
+    ("आटा", "atta"),
+    ("ग्लूटेन", "gluten"),
+    ("अंडे", "anda"),
+    ("अंडा", "anda"),
+    ("सोया", "soya"),
+    ("तिल", "sesame"),
+    ("एलर्जी", "allergy"),
+    ("ऐलर्जी", "allergy"),
+    ("एलर्जिक", "allergic"),
+    ("इन्टॉलरेंस", "intolerance"),
+    ("मुझे", "mujhe"),
+    ("मुझको", "mujhko"),
+    ("सिर्फ", "sirf"),
+    ("केवल", "sirf"),
+    ("वेज", "veg"),
+    ("जैन", "jain"),
+    ("बिना", "bina"),
+    ("प्याज", "pyaz"),
+    ("प्याज़", "pyaz"),
+    ("लहसुन", "lehsun"),
+    ("खाना", "khana"),
+    ("नहीं", "nahi"),
+    ("नही", "nahi"),
+    ("खुजली", "khujli"),
+    ("सूजन", "sujan"),
+    ("उल्टी", "ultee"),
+    ("हैं", "hain"),
+    ("हूँ", "hu"),
+    ("है", "hai"),
+    ("और", "aur"),
+    ("लेकिन", "lekin"),
+    ("से", "se"),
+    ("की", "ki"),
+    ("का", "ka"),
+    ("को", "ko"),
+)
+_DEVANAGARI_TOKEN_LOOKUP: dict[str, str] = dict(_DEVANAGARI_TOKEN_MAP)
+_DEVANAGARI_TOKEN_RE = re.compile(
+    r"(?<![\u0900-\u097f])(?:"
+    + "|".join(re.escape(src) for src, _ in sorted(_DEVANAGARI_TOKEN_MAP, key=lambda kv: len(kv[0]), reverse=True))
+    + r")(?![\u0900-\u097f])"
+)
+
+
+def _normalize_safety_text(text: str) -> str:
+    """Normalize punctuation and bounded Devanagari Hindi food-safety vocabulary."""
+    out = (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2010", "-")
+        .replace("\u2011", "-")
+        .replace("\u2012", "-")
+        .replace("\u2013", "-")
+        .replace("\u0964", ".")
+    )
+    out = re.sub(r"[\u00a0\u2007\u2009\u202f\u3000]", " ", out)
+    out = re.sub(r"\s*\u2014\s*", ", ", out)
+    if any("\u0900" <= ch <= "\u097f" for ch in out):
+        out = _DEVANAGARI_TOKEN_RE.sub(lambda m: _DEVANAGARI_TOKEN_LOOKUP[m.group(0)], out)
+    return out
+
+
 _DIET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "jain",
         re.compile(
             r"\bjain(?:\s+food|\s+only|\s+diet|\s+khana|-friendly)?\b"
+            r"|\bsirf\s+jain\b"
             r"|\bbina\s+(?:pya+z|onion)\s+(?:aur\s+|and\s+)?(?:lahsun|lehsun|garlic)\b",
             re.IGNORECASE,
         ),
@@ -589,8 +711,8 @@ _DIET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "veg",
         re.compile(
-            r"\b(?:i\s+am|i'?m|strictly|keep\s+it|only)\s+(?:a\s+)?(?:veg|vegetarian|vegan)\b"
-            r"|\b(?:veg|vegetarian)\s+only\b|\bpure\s+veg\b|\bshuddh\s+shakahari\b|\bshakahari\b"
+            r"\b(?:i\s+am|i'?m|strictly|keep\s+it|only|sirf)\s+(?:a\s+)?(?:veg|vegetarian|vegan)\b"
+            r"|\b(?:veg|vegetarian)\s+(?:only|khana|hi)\b|\bpure\s+veg\b|\bshuddh\s+shakahari\b|\bshakahari\b"
             r"|(?<!non-)(?<!non\s)\bvegetarian\b|\bvegan\b|\bno\s+meat\b",
             re.IGNORECASE,
         ),
@@ -608,6 +730,8 @@ class ParsedConstraints:
     intolerances: tuple[str, ...] = ()
     avoidances: tuple[str, ...] = ()
     unsupported_allergens: tuple[str, ...] = ()
+    needs_clarification: bool = False
+    clarification_reason: str | None = None
 
     @property
     def all_allergens(self) -> list[str]:
@@ -747,9 +871,10 @@ def _extract_from_affirmative_segment(
     ):
         cleaned = pat.sub(" , ", cleaned)
 
-    # 2. Strip negated allergy/intolerance/avoidance spans and explicit removal commands.
+    # 2. Strip negated allergy/intolerance/avoidance/symptom spans and explicit removal commands.
     for neg_pat in _NEGATED_ALLERGY_PATTERNS:
         cleaned = neg_pat.sub(" , ", cleaned)
+    cleaned = _NEGATED_SYMPTOM_RE.sub(" , ", cleaned)
     cleaned = _REMOVAL_REQUEST_RE.sub(" , ", cleaned)
 
     # 3. Strip negated diet spans (including "not non-vegetarian" so double negative is neutral).
@@ -770,10 +895,16 @@ def _extract_from_affirmative_segment(
     if re.search(r"\bceliac\b", cleaned, re.IGNORECASE):
         intolerances.append("gluten")
 
-    # 6.5. Extract explicit symptom-based allergy triggers ("peanuts give me hives", "moongfali se khujli")
+    # 6.5. Extract explicit symptom-based allergy triggers ("peanuts give me hives", "peanuts make my throat swell shut", "I get hives from shellfish", "moongfali se khujli")
     #      before prefix triggers, and mask matched symptom phrases cleanly.
     for m_sym in _SYMPTOM_CAUSE_RE.finditer(cleaned):
-        raw_items = m_sym.group("items") or m_sym.group("h_items") or m_sym.group("t_items") or ""
+        raw_items = (
+            m_sym.group("items")
+            or m_sym.group("r_items")
+            or m_sym.group("h_items")
+            or m_sym.group("t_items")
+            or ""
+        )
         for item in _split_list_items(raw_items):
             d, canon, unsup = _classify_list_item(item, allow_open_unsupported=False)
             if d:
@@ -887,24 +1018,14 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
     if not text or not text.strip():
         return ParsedConstraints(diet=None)
 
-    normalized = (
-        text.replace("\u2019", "'")
-        .replace("\u2018", "'")
-        .replace("\u201c", '"')
-        .replace("\u201d", '"')
-        .replace("\u2010", "-")
-        .replace("\u2011", "-")
-        .replace("\u2012", "-")
-        .replace("\u2013", "-")
-    )
-    normalized = re.sub(r"[\u00a0\u2007\u2009\u202f\u3000]", " ", normalized)
-    normalized = re.sub(r"\s*\u2014\s*", ", ", normalized)
+    normalized = _normalize_safety_text(text)
 
     found_diets: list[str] = []
     allergies: list[str] = []
     intolerances: list[str] = []
     avoidances: list[str] = []
     unsupported: list[str] = []
+    clarification_reasons: list[str] = []
 
     cursor = 0
     raw_segments: list[tuple[str, bool]] = []
@@ -924,9 +1045,19 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
         seg = _THIRD_PARTY_CLAUSE_RE.sub(" ", seg).strip()
         if not seg:
             continue
+        if _UNCERTAINTY_RE.search(seg):
+            cue_cleaned = seg
+            for neg_pat in _NEGATED_ALLERGY_PATTERNS:
+                cue_cleaned = neg_pat.sub(" , ", cue_cleaned)
+            cue_cleaned = _NEGATED_SYMPTOM_RE.sub(" , ", cue_cleaned)
+            cue_cleaned = _REMOVAL_REQUEST_RE.sub(" , ", cue_cleaned)
+            if _AMBIGUOUS_SAFETY_CUE_RE.search(cue_cleaned):
+                clarification_reasons.append(
+                    "Uncertain allergy or dietary sensitivity statement detected."
+                )
+            continue
         if (
-            _UNCERTAINTY_RE.search(seg)
-            or _HYPOTHETICAL_RE.search(seg)
+            _HYPOTHETICAL_RE.search(seg)
             or _HISTORICAL_RE.search(seg)
             or _NEGATED_REPORT_RE.search(seg)
             or _REPORTED_QUESTION_RE.search(seg)
@@ -973,6 +1104,16 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
         intolerances.extend(it)
         avoidances.extend(av)
         unsupported.extend(un)
+        if not (al or it or av or un):
+            cue_check = seg
+            for neg_pat in _NEGATED_ALLERGY_PATTERNS:
+                cue_check = neg_pat.sub(" , ", cue_check)
+            cue_check = _NEGATED_SYMPTOM_RE.sub(" , ", cue_check)
+            cue_check = _REMOVAL_REQUEST_RE.sub(" , ", cue_check)
+            if _AMBIGUOUS_SAFETY_CUE_RE.search(cue_check):
+                clarification_reasons.append(
+                    "Allergy or reaction cue detected without an identifiable allergen."
+                )
 
     return ParsedConstraints(
         diet=merge_strictest_diet(*found_diets),
@@ -980,6 +1121,8 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
         intolerances=_dedupe_preserve(intolerances),
         avoidances=_dedupe_preserve(avoidances),
         unsupported_allergens=_dedupe_preserve(unsupported),
+        needs_clarification=bool(clarification_reasons),
+        clarification_reason=clarification_reasons[0] if clarification_reasons else None,
     )
 
 

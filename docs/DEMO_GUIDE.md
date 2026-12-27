@@ -2,7 +2,7 @@
 
 Use this walkthrough to verify Twiggy Genie's conversational commerce workflow, safety enforcement, explicit confirmation boundary, and MCP integration locally.
 
-> **Deployment Note:** Live hosted deployment (Render/Vercel/hosted Supabase migrations) is pending completion; follow [`README.md`](../README.md) first to run PostgreSQL `17`, FastAPI (`127.0.0.1:8000`), and Next.js (`127.0.0.1:3000`) locally with a seeded catalog.
+> **Deployment & Local Sandbox Note:** The P1 release baseline (`59c32b4`) is deployed on Vercel (`https://twiggy-genie-frontend-psi.vercel.app`), Render (`https://twiggy-genie-c7ys.onrender.com`), and hosted Supabase (`0007_enable_rls` on `15/15` public tables; `/health/ready` and `/mcp` verified). Local Task 4 remediations (`P1-2`, `P2-1`–`P2-5`) remain uncommitted pending review. Follow [`README.md`](../README.md) to run PostgreSQL `17`, FastAPI (`127.0.0.1:8000`), and Next.js (`127.0.0.1:3000`) locally against a seeded disposable catalog for deterministic offline/sandbox testing.
 
 ---
 

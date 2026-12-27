@@ -1,6 +1,6 @@
 # Testing & Verification Matrix — Twiggy Genie
 
-All tests below were executed locally against the exact verified repository state (`phase-0/foundation`, with `0001`–`0007` Alembic migrations and disposable PostgreSQL `17`). No test results were fabricated, and skipped PostgreSQL-gated tests are reported explicitly alongside the separate full PostgreSQL integration run.
+All tests below were executed locally against the current workspace (`phase-0/foundation` on top of deployed baseline `59c32b4`, with `0001`–`0007` Alembic migrations and disposable loopback PostgreSQL `17` containers). No test results were fabricated, and PostgreSQL-gated skips in the non-destructive suite are reported explicitly alongside the separate PostgreSQL integration and seeded discovery runs.
 
 ---
 
@@ -8,20 +8,22 @@ All tests below were executed locally against the exact verified repository stat
 
 | Check | Scope | Result | Duration | Exit Code |
 |---|---|---|---|---:|
-| **Backend Non-Destructive Full Suite** | Full `backend/tests/` (`TEST_DATABASE_URL=""`) | **`436 passed, 0 failed, 108 skipped`** *(all `108` skips require `TEST_DATABASE_URL`)* | `56.88s` | `0` |
-| **Backend Full PG17 Integration (`11` Modules)** | Existing `9` PG17 modules **plus** `test_post_claude_phase1_safety_lifecycle.py` & `test_post_claude_phase2_3_4_journeys_and_runtime.py` against disposable loopback PG17 (`0001`–`0007`, `15/15` public tables with RLS) | **`254 passed, 0 failed, 0 skipped`** *(plus `9/9` `test_wp_d2_r2_pg_timeout.py` re-verified after final `run_eval.py` tweak)* | `388.60s` | `0` |
-| **Ruff (Isolated Core Rules)** | `E4,E7,E9,F,B --ignore B008` on all modified/added backend modules & tests | **`All checks passed!`** | `<2s` | `0` |
-| **Frontend TypeScript** | `tsc --noEmit` | **`0` errors** | `<15s` | `0` |
-| **Frontend ESLint** | `eslint .` | **`0` errors** | `<30s` | `0` |
-| **Frontend Vitest** | All frontend unit/component specs (`fileParallelism: false, maxWorkers: 1`) | **`16/16` files, `91/91` tests passed** | `163.79s` | `0` |
-| **Frontend Production Build** | `next build` (Next.js `15.5.31`) | **`8/8` routes built & traced** | `~105s` | `0` |
-| **Evaluation Runner Dry-Run (`--all`)** | `run_eval.py --dry-run-validate --all` | **`40` discovered / `40` selected, `0` uncovered categories** | `<5s` | `0` |
-| **Groq-Only 40-Intent Live Evaluation** | `run_eval.py --provider groq --all --eval-time-ist 2026-12-27T13:00:00+05:30 --seed-if-empty` | `40` executed (`7` PASS, `0` FAIL, `12` ERROR, `21` NOT_VERIFIABLE, **`0` safety violations**) | `13m28s` | `1` |
-| **Diff Hygiene** | `git diff --check` | **`0` whitespace/conflict issues** | `<2s` | `0` |
+| **Backend Non-Destructive Full Suite** | Full `backend/tests/` (`TEST_DATABASE_URL=""`) | **`499 passed, 0 failed, 118 skipped`** *(all `118` skips require `TEST_DATABASE_URL`)* | — | `0` |
+| **Backend Clean-Clone Verification** | Copied `backend/` (`pytest.ini`, no `.env` or `dataset/`) running CI-equivalent `python -m pytest -q` | **`491 passed, 0 failed, 126 skipped`** *(118 PG17 + 8 local-dataset skips)* | — | `0` |
+| **Backend Full PG17 Integration (`18` Modules)** | All `18` `TEST_DATABASE_URL`-gated PG17 modules (`test_final_p1_rls.py` through `test_wp_d2_r2_pg_timeout.py`, including `test_task4_p1_p2_remediation.py`) on disposable PG17 (`0001`–`0007`, `15/15` RLS) | **`378 passed, 0 failed, 0 skipped`** | — | `0` |
+| **Backend Seeded PG17 Discovery Suite** | `tests/test_phase2_discovery.py` against separate seeded PG17 DB (`120` restaurants / `3,000` dishes) | **`40 passed, 0 failed, 0 skipped`** | `8.31s` | `0` |
+| **Ruff (Isolated Core Rules — CI Target)** | `--isolated --select E4,E7,E9,F,B012` on `app` and CI test files | **`All checks passed!`** | `<2s` | `0` |
+| **Frontend TypeScript** | `tsc --noEmit` | **`0` errors** | — | `0` |
+| **Frontend ESLint** | `eslint .` | **`0` errors** | — | `0` |
+| **Frontend Vitest** | All `16` frontend unit/component test files | **`16/16` files, `100/100` tests passed** | `187.57s` | `0` |
+| **Frontend Production Build** | `next build` (`Next.js 15.5.31`) | **`8/8` routes built & traced** | — | `0` |
+| **Gemini 40-Intent Live Run (Incomplete / Provider-Degraded)** | `run_eval.py --provider gemini --all` (`20261227T192335Z_007f19dd`, `gemini-3.1-flash-lite`) | **Incomplete (`14/40` provider errors: `8` `PROVIDER_RATE_LIMITED`, `6` `PROVIDER_TIMEOUT`)**; `8` PASS, `0` FAIL, `18` NOT_VERIFIABLE, **`0` safety violations**, `CLEAN` redaction scan | `~12m` | `1` |
+| **Groq 40-Intent Live Rerun (Quota-Exhausted Failure)** | `run_eval.py --provider groq --all` (`20261227T193325Z_f99e9984`, `openai/gpt-oss-120b`) | **Failed on Groq quota exhaustion (`39/40` `PROVIDER_RATE_LIMITED`)**; `0` PASS, `0` FAIL, `1` NOT_VERIFIABLE, **`0` safety violations**, `CLEAN` redaction scan | `~3m` | `1` |
+| **Diff Hygiene & Secret Scan** | `git diff --check` and diff regex scan | **`0` whitespace/conflict issues, `0` real secrets** | `<2s` | `0` |
 
-### Not Re-Run in Final Audit Gate
-- **Playwright Browser E2E (`frontend/tests/e2e/`):** Passed in Phase 6.5.5 WP-4 (`desktop-chromium` + `mobile-chromium`); not re-executed in the final audit pass (no frontend code changed since the master audit).
-- **Hosted Supabase / Render / Vercel Live Probes:** Prohibited prior to authorized deployment.
+### Notes on Test Scope
+- **Playwright Browser E2E (`frontend/tests/e2e/`):** Passed in Phase 6.5.5 WP-4 (`desktop-chromium` + `mobile-chromium`); not re-executed in this pass.
+- **Hosted Live Checks (`59c32b4`):** Render `/health/ready` (`200`), Vercel frontend, hosted Supabase schema/RLS (`0007_enable_rls`), and remote Render `/mcp` Streamable HTTP (`initialize` + `tools/list` exposing `8` tools) were verified against the deployed P1 baseline without placing real orders or modifying hosted DB rows.
 
 ---
 
@@ -57,7 +59,7 @@ export TEST_DATABASE_URL="" DATABASE_URL="" MIGRATION_DATABASE_URL=""
 ./.venv/bin/python -m pytest -q
 ```
 
-### Full Disposable PostgreSQL 17 Integration Suite (`243` Tests)
+### Full Disposable PostgreSQL 17 Integration Suite (`18` Modules, `378` Tests) + Seeded Discovery (`40` Tests)
 
 ```powershell
 # Start isolated loopback PostgreSQL 17 container (127.0.0.1:5439, tmpfs)
@@ -74,33 +76,39 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://twiggy_test:twiggy_test_local@127
 .\.venv\Scripts\python.exe -m pytest `
     tests/test_final_p1_rls.py `
     tests/test_p0_remediation.py `
+    tests/test_phase1_foundation.py `
+    tests/test_phase3_cart_schema.py `
+    tests/test_phase3_cart_service.py `
     tests/test_phase3_pg_integration.py `
     tests/test_phase4_pg_integration.py `
     tests/test_phase5_mcp_pg_integration.py `
     tests/test_phase6_1_pg_integration.py `
     tests/test_phase6_3_pg_integration.py `
+    tests/test_phase6_4_chat_api.py `
     tests/test_phase6_5_5_wp1_hardening.py `
-    tests/test_wp_d2_r2_pg_timeout.py `
     tests/test_post_claude_phase1_safety_lifecycle.py `
-    tests/test_post_claude_phase2_3_4_journeys_and_runtime.py -q
+    tests/test_post_claude_phase2_3_4_journeys_and_runtime.py `
+    tests/test_task2_p0_safety_and_cors.py `
+    tests/test_task3_p1_stabilization.py `
+    tests/test_task4_p1_p2_remediation.py `
+    tests/test_wp_d2_r2_pg_timeout.py -q
 
 docker compose -f ..\backend\docker-compose.test.yml down -v
 ```
 
-*(Note: `run_eval.py` also enforces an isolated database guard requiring a loopback host, `test` or `eval` in the DB name, and non-overlap with `DATABASE_URL` / `MIGRATION_DATABASE_URL`.)*
+*(Run `tests/test_phase2_discovery.py` against a separate freshly seeded loopback DB `DATABASE_URL` with `TEST_DATABASE_URL=""`. Note: `run_eval.py` also enforces an isolated database guard requiring a loopback host, `test` or `eval` in the DB name, and non-overlap with `DATABASE_URL` / `MIGRATION_DATABASE_URL`.)*
 
-### Backend Ruff Lint Check (from `backend/`)
+### Backend Ruff Lint Check (Matching `.github/workflows/ci.yml`, from `backend/`)
 
 ```powershell
-.\.venv\Scripts\python.exe -m ruff check --isolated --select E4,E7,E9,F,B --ignore B008 `
-    app/services/conversation_service.py `
-    app/ai/tool_registry.py `
-    app/mcp/server.py `
-    app/scripts/run_eval.py `
-    tests/test_phase6_3_orchestration.py `
-    tests/test_phase5_mcp_protocol.py `
-    tests/test_wp_d2_eval_runner.py `
-    tests/test_final_groq_reliability.py
+.\.venv\Scripts\python.exe -m ruff check --isolated --select E4,E7,E9,F,B012 `
+    app `
+    tests/test_phase0_foundation.py `
+    tests/test_phase1_foundation.py `
+    tests/test_task2_p0_safety_and_cors.py `
+    tests/test_task3_p1_stabilization.py `
+    tests/test_task4_p1_p2_remediation.py `
+    tests/test_wp_d2_eval_runner.py
 ```
 
 ### Frontend Verification (from `frontend/`)

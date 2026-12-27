@@ -300,16 +300,46 @@ def deterministic_mutation_id(
     return f"genie-{digest}-{tool_call_index}"
 
 
-def _slim_dish_for_model(dish: dict[str, Any]) -> dict[str, Any]:
+def _slim_dish_for_model(dish: dict[str, Any], *, aggressive: bool = False) -> dict[str, Any]:
     """Drop redundant parent/boilerplate fields from per-dish AI tool items."""
-    out = {
-        k: v
-        for k, v in dish.items()
-        if k not in ("restaurant_id", "restaurant_name", "city", "cuisine", "source_price_rupees")
+    drop_keys = {
+        "restaurant_id",
+        "restaurant_name",
+        "city",
+        "cuisine",
+        "source_price_rupees",
     }
+    if aggressive:
+        drop_keys.update({"rating", "spice_level", "prep_minutes", "safety_code", "cross_contamination_warning"})
+    out = {k: v for k, v in dish.items() if k not in drop_keys}
     if out.get("safety_reason") == "No user allergens declared.":
         out.pop("safety_reason", None)
+    elif aggressive and isinstance(out.get("safety_reason"), str) and len(out["safety_reason"]) > 80:
+        out["safety_reason"] = out["safety_reason"][:77] + "..."
     return out
+
+
+def _apply_list_truncation(compacted: dict[str, Any], max_items: int) -> None:
+    """Slice oversized list keys to ``max_items`` while updating pagination guidance cleanly."""
+    for key in ("dishes", "items"):
+        val = compacted.get(key)
+        if isinstance(val, list) and len(val) > max_items:
+            orig_len = len(val)
+            if f"{key}_total_available" not in compacted:
+                compacted[f"{key}_total_available"] = orig_len
+            kept = val[:max_items]
+            compacted[key] = kept
+            compacted[f"{key}_truncated"] = True
+            if isinstance(compacted.get("pagination"), dict):
+                compacted["pagination"] = {
+                    **compacted["pagination"],
+                    "returned_count": len(kept),
+                }
+            compacted["pagination_note"] = (
+                f"Only the first {len(kept)} of {orig_len} items fit in this response; "
+                f"re-query with page_size={len(kept)} and page=2 (or narrow filters) "
+                f"so items {len(kept) + 1}..{orig_len} are not skipped."
+            )
 
 
 def compact_tool_payload(
@@ -318,7 +348,7 @@ def compact_tool_payload(
     max_bytes: int = MAX_TOOL_PAYLOAD_BYTES,
     max_list_items: int = MAX_COMPACT_LIST_ITEMS,
 ) -> dict[str, Any]:
-    """Bound and slim serialized tool payloads so menus fit fast within model context."""
+    """Bound and slim serialized tool payloads so pages fit cleanly without silently skipping rows."""
     compacted = dict(payload)
     if isinstance(compacted.get("items"), list):
         slim_items: list[Any] = []
@@ -347,35 +377,57 @@ def compact_tool_payload(
     if len(encoded.encode("utf-8")) <= max_bytes:
         return compacted
 
-    for key in ("dishes", "items"):
-        val = compacted.get(key)
-        if isinstance(val, list) and len(val) > max_list_items:
-            compacted[f"{key}_total_available"] = len(val)
-            compacted[key] = val[:max_list_items]
-            compacted[f"{key}_truncated"] = True
-
-    encoded2 = json.dumps(compacted)
-    if len(encoded2.encode("utf-8")) <= max_bytes:
-        if any(compacted.get(f"{k}_truncated") for k in ("dishes", "items")):
-            compacted["pagination_note"] = (
-                "Some items on this page were omitted for size; pass smaller page_size "
-                "or narrow filters (e.g., restaurant_query, cuisine, dish_query) to inspect all items."
+    # Pass 2 (P2-3): compact repeated/secondary fields & cap matching_dishes per restaurant
+    # BEFORE dropping any restaurant/dish rows from the current page. Preserve honest
+    # truncation metadata so callers know to invoke get_menu(restaurant_id=...) for the rest.
+    if isinstance(compacted.get("items"), list):
+        compact_items: list[Any] = []
+        any_md_truncated = False
+        for item in compacted["items"]:
+            if not isinstance(item, dict):
+                compact_items.append(item)
+                continue
+            c = {
+                k: v
+                for k, v in item.items()
+                if k not in ("timezone", "open_hours", "eta_basis", "eta_assumptions")
+            }
+            if isinstance(c.get("matching_dishes"), list):
+                orig_md = c["matching_dishes"]
+                if len(orig_md) > 1:
+                    c["matching_dishes_total"] = len(orig_md)
+                    c["matching_dishes_truncated"] = True
+                    any_md_truncated = True
+                c["matching_dishes"] = [
+                    _slim_dish_for_model(d, aggressive=True) if isinstance(d, dict) else d
+                    for d in orig_md[:1]
+                ]
+            compact_items.append(c)
+        compacted["items"] = compact_items
+        if any_md_truncated:
+            compacted["matching_dishes_note"] = (
+                "Additional matching dishes exist for one or more restaurants "
+                "(see matching_dishes_total); call get_menu(restaurant_id=..., "
+                "dish_query=..., page=1) to inspect all matching dishes."
             )
+        if len(json.dumps(compacted).encode("utf-8")) <= max_bytes:
+            return compacted
+
+    if isinstance(compacted.get("dishes"), list):
+        compacted["dishes"] = [
+            _slim_dish_for_model(d, aggressive=True) if isinstance(d, dict) else d
+            for d in compacted["dishes"]
+        ]
+        if len(json.dumps(compacted).encode("utf-8")) <= max_bytes:
+            return compacted
+
+    # Pass 3: list item cap with explicit next-page continuation hint.
+    _apply_list_truncation(compacted, max_list_items)
+    if len(json.dumps(compacted).encode("utf-8")) <= max_bytes:
         return compacted
 
-    # Hard fallback trim if items themselves are unusually large
-    for key in ("dishes", "items"):
-        val = compacted.get(key)
-        if isinstance(val, list) and len(val) > 5:
-            if f"{key}_total_available" not in compacted:
-                compacted[f"{key}_total_available"] = len(val)
-            compacted[key] = val[:5]
-            compacted[f"{key}_truncated"] = True
-    if any(compacted.get(f"{k}_truncated") for k in ("dishes", "items")):
-        compacted["pagination_note"] = (
-            "Some items on this page were omitted for size; pass smaller page_size "
-            "or narrow filters (e.g., restaurant_query, cuisine, dish_query) to inspect all items."
-        )
+    # Pass 4: hard fallback trim if items themselves remain oversized.
+    _apply_list_truncation(compacted, 5)
     return compacted
 
 

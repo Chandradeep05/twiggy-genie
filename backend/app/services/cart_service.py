@@ -674,11 +674,10 @@ def promote_restrictions_to_profile(
         list(cart.active_allergens or []) if cart is not None else [],
         list(conv.constraint_allergens or []) if conv is not None else [],
     )
-    if allergens is not None:
+    selected_allergens: list[str] = []
+    if allergens:
         requested = set(merge_allergens(allergens))
         selected_allergens = [a for a in temp_allergens if a in requested]
-    else:
-        selected_allergens = temp_allergens
 
     updated_allergens = merge_allergens(list(profile.allergens or []), selected_allergens)
     updated_profile = upsert_profile_for_user(
@@ -702,8 +701,8 @@ def promote_restrictions_to_profile(
             db,
             user_id,
             clear_diet=promote_diet,
-            clear_allergens=(allergens is None),
-            remove_allergens=allergens if allergens else None,
+            clear_allergens=False,
+            remove_allergens=selected_allergens if selected_allergens else None,
         )
         if conv is not None:
             clear_conversation_safety_constraints(
@@ -711,8 +710,8 @@ def promote_restrictions_to_profile(
                 user_id,
                 conv.id,
                 clear_diet=promote_diet,
-                clear_allergens=(allergens is None),
-                remove_allergens=allergens if allergens else None,
+                clear_allergens=False,
+                remove_allergens=selected_allergens if selected_allergens else None,
             )
 
     return updated_profile, get_user_restrictions_summary(

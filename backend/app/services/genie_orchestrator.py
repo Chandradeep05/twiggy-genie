@@ -53,7 +53,7 @@ from app.services.conversation_service import (
     load_turn_trimmed_history,
 )
 from app.services.profile_service import get_profile_for_user
-from app.services.safety_service import extract_constraints_from_text
+from app.services.safety_service import parse_constraints_from_text
 
 MAX_TOOL_CALLS_PER_TURN = 12
 TOOL_TIMEOUT_SECONDS = 10.0
@@ -212,8 +212,10 @@ class GenieOrchestrator:
     ) -> list[ProviderMessage]:
         db: Session = self._session_factory_provider()()
         try:
+            parsed_safety = parse_constraints_from_text(content) if content else None
             if content:
-                ext_diet, ext_allergens = extract_constraints_from_text(content)
+                ext_diet = parsed_safety.diet if parsed_safety else None
+                ext_allergens = parsed_safety.all_allergens if parsed_safety else []
                 if ext_diet is not None or ext_allergens:
                     record_conversation_safety_constraints(
                         db,
@@ -226,6 +228,14 @@ class GenieOrchestrator:
             cart = view_cart(db, user_id)
             conv: Conversation | None = get_conversation_owned(db, conversation_id, user_id)
             sys_prompt = build_system_prompt(profile, cart, conv)
+            if parsed_safety is not None and parsed_safety.needs_clarification:
+                sys_prompt = (
+                    sys_prompt
+                    + "\n\nSAFETY CLARIFICATION REQUIRED: "
+                    + (parsed_safety.clarification_reason or "Ambiguous safety concern detected.")
+                    + " Ask the user to clarify exact allergens or dietary restrictions BEFORE "
+                    + "recommending dishes, adding to cart, or previewing an order."
+                )
             history = load_turn_trimmed_history(db, conversation_id)
             return [ProviderMessage(role="system", content=sys_prompt), *history]
         finally:
@@ -442,6 +452,12 @@ class GenieOrchestrator:
 
         total_tools_executed = 0
         prior_completed_adds: set[tuple[str, int, str]] = set()
+        parsed_turn_safety = parse_constraints_from_text(content) if content else None
+        pending_safety_clarification = (
+            parsed_turn_safety.clarification_reason
+            if parsed_turn_safety is not None and parsed_turn_safety.needs_clarification
+            else None
+        )
         try:
             if acq.status == "recovered":
                 total_tools_executed, prior_completed_adds = await anyio.to_thread.run_sync(
@@ -675,7 +691,27 @@ class GenieOrchestrator:
                         if raw_dish and isinstance(raw_qty, int) and not isinstance(raw_qty, bool) and raw_mode == "add":
                             dup_add_key = (raw_dish, raw_qty, raw_mode)
 
-                    if dup_add_key is not None and dup_add_key in prior_completed_adds:
+                    if (
+                        pending_safety_clarification is not None
+                        and scoped_tc.name in ("add_to_cart", "preview_order")
+                    ):
+                        from app.ai.tool_registry import ToolExecutionResult
+
+                        tool_res = ToolExecutionResult(
+                            tool_call_id=scoped_tc.id,
+                            tool_name=scoped_tc.name,
+                            payload={
+                                "code": "AMBIGUOUS_SAFETY_CUE",
+                                "message": (
+                                    pending_safety_clarification
+                                    + " Ask the user to clarify exact allergens or dietary restrictions first."
+                                ),
+                                "details": {},
+                            },
+                            is_error=True,
+                            error_code="AMBIGUOUS_SAFETY_CUE",
+                        )
+                    elif dup_add_key is not None and dup_add_key in prior_completed_adds:
                         from app.ai.tool_registry import ToolExecutionResult
 
                         tool_res = ToolExecutionResult(
