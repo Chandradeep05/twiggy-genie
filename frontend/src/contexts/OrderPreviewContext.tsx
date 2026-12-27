@@ -34,6 +34,7 @@ export interface DeliveryAddressSummary {
 
 export interface OrderPreviewStoreState {
   ownerUserId: string | null;
+  conversationId: string | null;
   isOpen: boolean;
   status: PreviewStatus;
   preview: OrderPreviewResponse | null;
@@ -50,6 +51,7 @@ export interface OrderPreviewStoreState {
 
 const INITIAL_STATE: OrderPreviewStoreState = {
   ownerUserId: null,
+  conversationId: null,
   isOpen: false,
   status: "closed",
   preview: null,
@@ -62,9 +64,14 @@ const INITIAL_STATE: OrderPreviewStoreState = {
 
 type PreviewAction =
   | { type: "RESET_FOR_USER"; userId: string | null }
-  | { type: "OPEN_LOADING" }
+  | { type: "OPEN_LOADING"; conversationId: string | null }
   | { type: "CLOSE"; clearInstructions?: boolean }
-  | { type: "PREVIEW_LOADED"; preview: OrderPreviewResponse; deliverySummary: DeliveryAddressSummary | null }
+  | {
+      type: "PREVIEW_LOADED";
+      preview: OrderPreviewResponse;
+      conversationId: string | null;
+      deliverySummary: DeliveryAddressSummary | null;
+    }
   | { type: "PREVIEW_ERROR"; code: string; message: string; existingOrderId?: string | null; markStale?: boolean }
   | { type: "MARK_STALE"; message: string }
   | { type: "SET_ACK_BUDGET"; checked: boolean }
@@ -83,6 +90,7 @@ function previewReducer(
     case "OPEN_LOADING":
       return {
         ...state,
+        conversationId: action.conversationId,
         isOpen: true,
         status: "loading",
         error: null,
@@ -95,6 +103,7 @@ function previewReducer(
         error: null,
         ...(action.clearInstructions
           ? {
+              conversationId: null,
               preview: null,
               ackBudgetChecked: false,
               ackHighValueChecked: false,
@@ -105,6 +114,7 @@ function previewReducer(
     case "PREVIEW_LOADED":
       return {
         ...state,
+        conversationId: action.preview.conversation_id ?? action.conversationId,
         isOpen: true,
         status: "review",
         preview: action.preview,
@@ -154,7 +164,8 @@ const STALE_CODES = new Set([
 
 export interface OrderPreviewContextValue {
   state: OrderPreviewStoreState;
-  openPreview: () => Promise<void>;
+  setActiveConversationId?: (conversationId: string | null) => void;
+  openPreview: (conversationIdOverride?: string | null) => Promise<void>;
   closePreview: () => void;
   setAckBudgetChecked: (checked: boolean) => void;
   setAckHighValueChecked: (checked: boolean) => void;
@@ -172,6 +183,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
 
   const [state, dispatch] = useReducer(previewReducer, INITIAL_STATE);
   const currentUserIdRef = useRef<string | null>(user?.id ?? null);
+  const activeConversationIdRef = useRef<string | null>(null);
   const prevUserIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
   const requestSeqRef = useRef(0);
@@ -189,6 +201,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
       abortRef.current?.abort();
       abortRef.current = null;
       confirmingRef.current = false;
+      activeConversationIdRef.current = null;
       latestAppliedSeqRef.current = requestSeqRef.current;
       prevUserIdRef.current = nextUserId;
       dispatch({ type: "RESET_FOR_USER", userId: nextUserId });
@@ -241,20 +254,53 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
     return () => window.clearTimeout(timer);
   }, [state.isOpen, state.preview, state.status]);
 
-  const openPreview = useCallback(async () => {
+  const setActiveConversationId = useCallback((conversationId: string | null) => {
+    const normalized = conversationId ? conversationId.trim() || null : null;
+    const prevConvId = activeConversationIdRef.current;
+    activeConversationIdRef.current = normalized;
+    if (prevConvId === normalized) return;
+
+    const s = stateRef.current;
+    if (!confirmingRef.current && (s.status === "loading" || s.status === "acknowledging")) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      latestAppliedSeqRef.current = ++requestSeqRef.current;
+    }
+    if (s.isOpen && s.conversationId !== normalized && !confirmingRef.current) {
+      if (s.preview) {
+        dispatch({
+          type: "MARK_STALE",
+          message: "Active conversation changed. Please refresh the order preview.",
+        });
+      } else {
+        dispatch({ type: "CLOSE" });
+      }
+    }
+  }, []);
+
+  const openPreview = useCallback(async (conversationIdOverride?: string | null) => {
     const requestUserId = currentUserIdRef.current;
     if (!requestUserId || confirmingRef.current) return;
+
+    const targetConversationId =
+      conversationIdOverride !== undefined
+        ? conversationIdOverride
+        : activeConversationIdRef.current;
 
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++requestSeqRef.current;
 
-    dispatch({ type: "OPEN_LOADING" });
+    dispatch({ type: "OPEN_LOADING", conversationId: targetConversationId ?? null });
 
     try {
       const [preview, profileResult] = await Promise.all([
-        apiClient.previewOrder(controller.signal),
+        apiClient.previewOrder(
+          targetConversationId
+            ? { conversationId: targetConversationId, signal: controller.signal }
+            : controller.signal
+        ),
         apiClient.getProfile(controller.signal).catch((err) => {
           if (isProfileNotFoundError(err)) return null;
           return null;
@@ -272,6 +318,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
       dispatch({
         type: "PREVIEW_LOADED",
         preview,
+        conversationId: targetConversationId ?? null,
         deliverySummary: profileResult
           ? {
               delivery_address: profileResult.delivery_address,
@@ -323,6 +370,8 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
   const submitAcknowledgements = useCallback(async () => {
     const requestUserId = currentUserIdRef.current;
     const currentPreview = stateRef.current.preview;
+    const targetConversationId =
+      stateRef.current.conversationId ?? activeConversationIdRef.current;
     if (!requestUserId || !currentPreview || confirmingRef.current) return;
 
     abortRef.current?.abort();
@@ -338,6 +387,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
         {
           acknowledge_budget_exceeded: stateRef.current.ackBudgetChecked,
           acknowledge_high_value: stateRef.current.ackHighValueChecked,
+          ...(targetConversationId ? { conversation_id: targetConversationId } : {}),
         },
         controller.signal
       );
@@ -349,9 +399,20 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
         return;
       }
       latestAppliedSeqRef.current = seq;
-      dispatch({ type: "PREVIEW_LOADED", preview: updated, deliverySummary: null });
+      dispatch({
+        type: "PREVIEW_LOADED",
+        preview: updated,
+        conversationId: targetConversationId ?? null,
+        deliverySummary: null,
+      });
     } catch (err) {
-      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) return;
+      if (
+        controller.signal.aborted ||
+        currentUserIdRef.current !== requestUserId ||
+        seq < latestAppliedSeqRef.current
+      ) {
+        return;
+      }
       if (err instanceof ApiError && err.code === "REQUEST_ABORTED") return;
       const code = err instanceof ApiError ? err.code : "ACK_FAILED";
       dispatch({
@@ -390,9 +451,11 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
 
     try {
       const cleanedInstructions = current.customerInstructions.trim() || null;
+      const targetConversationId = current.conversationId ?? activeConversationIdRef.current;
       const order = await apiClient.confirmOrder(
         {
           confirmation_id: preview.confirmation_id,
+          ...(targetConversationId ? { conversation_id: targetConversationId } : {}),
           customer_instructions: cleanedInstructions,
         },
         controller.signal
@@ -406,7 +469,9 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
       void refreshCart();
       router.push(`/orders/${order.id}`);
     } catch (err) {
-      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) return;
+      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) {
+        return;
+      }
       if (err instanceof ApiError && err.code === "CONFIRMATION_ALREADY_USED" && err.existingOrderId) {
         dispatch({ type: "CLOSE", clearInstructions: true });
         void refreshCart();
@@ -432,6 +497,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
   const value = useMemo<OrderPreviewContextValue>(
     () => ({
       state,
+      setActiveConversationId,
       openPreview,
       closePreview,
       setAckBudgetChecked,
@@ -442,6 +508,7 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
     }),
     [
       state,
+      setActiveConversationId,
       openPreview,
       closePreview,
       setAckBudgetChecked,

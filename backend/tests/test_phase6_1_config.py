@@ -159,3 +159,17 @@ def test_production_cors_origins_do_not_include_dev_localhost():
                 },
             )
             assert denied.headers.get("access-control-allow-origin") is None
+
+
+def test_cors_origins_normalizes_trailing_slashes_and_rejects_wildcard():
+    s = Settings(
+        _env_file=None,
+        cors_origins=" HTTPS://Twiggy-Genie-Frontend-Psi.Vercel.App/ , http://localhost:3000/// ",
+    )
+    assert s.cors_origins_list == [
+        "https://twiggy-genie-frontend-psi.vercel.app",
+        "http://localhost:3000",
+    ]
+    for bad in ("*", "https://twiggy.vercel.app,*", "https://*.vercel.app", "null", "https://a.test, null", "   "):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, cors_origins=bad)

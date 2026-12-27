@@ -567,18 +567,14 @@ def execute_genie_tool(
 
         if tool_name == "preview_order":
             args = _PreviewOrderArgs.model_validate(arguments)
-            conv_diet, conv_allergens = get_conversation_safety_constraints(
-                db, user_id, conversation_id
-            )
-            merged_diet = merge_strictest_diet(conv_diet, args.diet)
-            merged_allergens = merge_allergens(conv_allergens, list(args.allergens))
             res = order_preview_order(
                 db,
                 user_id,
                 is_eval=False,
                 approval_channel="pending",
-                extra_diet=merged_diet,
-                extra_allergens=merged_allergens,
+                conversation_id=conversation_id,
+                extra_diet=args.diet,
+                extra_allergens=list(args.allergens),
             )
             return ToolExecutionResult(
                 tool_call_id=tool_call_id,

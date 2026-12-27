@@ -133,9 +133,34 @@ class Settings(BaseSettings):
     def mcp_allowed_hosts_list(self) -> list[str]:
         return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
+    @staticmethod
+    def _parse_cors_origins(value: str) -> list[str]:
+        entries = [
+            origin.strip().rstrip("/").lower()
+            for origin in value.split(",")
+            if origin.strip().rstrip("/")
+        ]
+        if not entries:
+            raise ValueError("CORS_ORIGINS must contain at least one explicit origin.")
+        for origin in entries:
+            if origin == "*" or "*" in origin:
+                raise ValueError(
+                    "CORS_ORIGINS must not contain wildcard '*' when credentials are enabled."
+                )
+            if origin == "null":
+                raise ValueError(
+                    "CORS_ORIGINS must not allow 'null' origin when credentials are enabled."
+                )
+        return entries
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _validate_cors_origins(cls, value: str) -> str:
+        return ",".join(cls._parse_cors_origins(value))
+
     @property
     def cors_origins_list(self) -> list[str]:
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        return self._parse_cors_origins(self.cors_origins)
 
     @property
     def has_database_url(self) -> bool:

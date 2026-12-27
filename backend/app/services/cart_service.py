@@ -237,14 +237,25 @@ def record_conversation_safety_constraints(
     """
     norm_diet = merge_strictest_diet(diet)
     norm_allergens = merge_allergens(allergens)
+    # Lock in canonical order (carts -> conversations) so concurrent checkout cannot deadlock
+    # and newly declared chat restrictions immediately invalidate prior open previews/confirmations.
+    cart_id: Optional[uuid.UUID] = None
+    if isinstance(db, Session):
+        cart_id = db.execute(
+            select(Cart.id).where(Cart.user_id == user_id).with_for_update()
+        ).scalar_one_or_none()
     conv = db.execute(
         select(Conversation)
         .where(Conversation.id == conversation_id, Conversation.user_id == user_id)
         .with_for_update()
     ).scalar_one_or_none()
     if conv is None:
+        if isinstance(db, Session):
+            db.rollback()
         return norm_diet, norm_allergens
 
+    res_diet = conv.constraint_diet
+    res_allergens = list(conv.constraint_allergens or [])
     if norm_diet is not None or norm_allergens:
         new_cd = merge_strictest_diet(conv.constraint_diet, norm_diet)
         new_ca = merge_allergens(list(conv.constraint_allergens or []), norm_allergens)
@@ -252,9 +263,17 @@ def record_conversation_safety_constraints(
             conv.constraint_diet = new_cd
             conv.constraint_allergens = new_ca
             conv.updated_at = func.now()
+            res_diet = new_cd
+            res_allergens = new_ca
+            if cart_id is not None:
+                invalidate_cart_previews_and_confirmations(db, cart_id)
             db.commit()
+        elif isinstance(db, Session):
+            db.rollback()
+    elif isinstance(db, Session):
+        db.rollback()
 
-    return conv.constraint_diet, list(conv.constraint_allergens or [])
+    return res_diet, res_allergens
 
 
 def record_session_safety_constraints(
@@ -272,7 +291,11 @@ def record_session_safety_constraints(
     """
     norm_diet = merge_strictest_diet(diet)
     norm_allergens = merge_allergens(allergens)
-    existing_cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    # Lock existing cart row (if present) BEFORE any conversation lock so lock order matches
+    # order_service (carts -> conversations).
+    existing_cart = db.execute(
+        select(Cart).where(Cart.user_id == user_id).with_for_update()
+    ).scalar_one_or_none()
     profile = get_profile_for_user(db, user_id)
 
     current_diet = merge_strictest_diet(
@@ -288,6 +311,10 @@ def record_session_safety_constraints(
     tightens = (proposed_diet != current_diet) or (
         set(proposed_allergens) != set(current_allergens)
     )
+
+    cart: Optional[Cart] = None
+    if tightens:
+        cart, _ = _acquire_and_lock_cart(db, user_id)
 
     conv_changed = False
     if conversation_id is not None and (norm_diet is not None or norm_allergens):
@@ -307,9 +334,11 @@ def record_session_safety_constraints(
     if not tightens:
         if conv_changed:
             db.commit()
+        elif isinstance(db, Session):
+            db.rollback()
         return current_diet, current_allergens
 
-    cart, _ = _acquire_and_lock_cart(db, user_id)
+    assert cart is not None
     new_diet = merge_strictest_diet(cart.active_diet, norm_diet)
     new_allergens = merge_allergens(list(cart.active_allergens or []), norm_allergens)
     changed = (new_diet != cart.active_diet) or (

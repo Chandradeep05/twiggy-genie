@@ -27,6 +27,7 @@ from app.db.models import (
     Cart,
     CartItem,
     Confirmation,
+    Conversation,
     Dish,
     Order,
     OrderItem,
@@ -55,7 +56,6 @@ from app.services.cart_service import (
     _fetch_restaurant_safe,
     _lock_cart_items,
     invalidate_cart_previews_and_confirmations,
-    record_session_safety_constraints,
 )
 from app.services.eta_service import calculate_eta, is_restaurant_open_at
 from app.services.profile_service import get_profile_for_user
@@ -153,6 +153,31 @@ def derive_order_status(
     return "DELIVERED"
 
 
+def _resolve_owned_conversation_safety(
+    db: Session,
+    user_id: uuid.UUID,
+    conversation_id: Optional[uuid.UUID],
+) -> tuple[Optional[str], list[str]]:
+    """Validate ownership of ``conversation_id`` under row lock and return its safety constraints."""
+    if conversation_id is None:
+        return None, []
+    conv = db.execute(
+        select(Conversation)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if conv is None:
+        raise OrderServiceError(
+            "CONVERSATION_NOT_FOUND",
+            "Conversation not found.",
+            http_status=404,
+        )
+    return conv.constraint_diet, list(conv.constraint_allergens or [])
+
+
 def _validate_cart_for_checkout(
     db: Session,
     user_id: uuid.UUID,
@@ -160,6 +185,9 @@ def _validate_cart_for_checkout(
     items: list[CartItem],
     profile: Optional[Profile],
     now: datetime,
+    *,
+    extra_diet: Optional[str] = None,
+    extra_allergens: Optional[list[str]] = None,
 ):
     if not items or cart.restaurant_id is None:
         raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
@@ -184,7 +212,10 @@ def _validate_cart_for_checkout(
         d.id: d
         for d in db.execute(select(Dish).where(Dish.id.in_(dish_ids))).scalars().all()
     }
-    user_diet, user_allergens, has_allergens = _effective_profile_safety(profile, cart)
+    base_diet, base_allergens, base_has_allergens = _effective_profile_safety(profile, cart)
+    user_diet = merge_strictest_diet(base_diet, extra_diet) or base_diet
+    user_allergens = merge_allergens(base_allergens, list(extra_allergens or []))
+    has_allergens = base_has_allergens or bool(user_allergens)
 
     preview_items: list[OrderPreviewItemResponse] = []
     subtotal_paise = 0
@@ -279,6 +310,7 @@ def _build_preview_response(
     *,
     session_row: OrderPreviewSession,
     confirmation_id: Optional[uuid.UUID],
+    conversation_id: Optional[uuid.UUID] = None,
     rest_name: str,
     preview_items: list[OrderPreviewItemResponse],
     eta_assumptions: str,
@@ -295,6 +327,7 @@ def _build_preview_response(
     return OrderPreviewResponse(
         preview_session_id=session_row.id,
         confirmation_id=confirmation_id,
+        conversation_id=conversation_id,
         cart_version=session_row.cart_version,
         restaurant_id=session_row.restaurant_id,
         restaurant_name=rest_name,
@@ -412,6 +445,28 @@ def _normalized_address(value: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
+def _invalidate_locked_cart_on_checkout_failure(
+    db: Session,
+    locked_cart_id: Optional[uuid.UUID],
+    exc: OrderServiceError,
+    now_utc: datetime,
+) -> None:
+    """Re-lock the cart and invalidate open previews/confirmations on safety or availability failure."""
+    if locked_cart_id is not None and exc.code in (
+        "DIETARY_CONFLICT",
+        "ALLERGEN_CONFLICT",
+        "UNKNOWN_ALLERGEN_COVERAGE",
+        "DISH_UNAVAILABLE",
+        "RESTAURANT_CLOSED",
+    ):
+        re_locked_cart_id = db.execute(
+            select(Cart.id).where(Cart.id == locked_cart_id).with_for_update()
+        ).scalar_one_or_none()
+        if re_locked_cart_id is not None:
+            invalidate_cart_previews_and_confirmations(db, re_locked_cart_id, now_utc=now_utc)
+            db.commit()
+
+
 def preview_order(
     db: Session,
     user_id: uuid.UUID,
@@ -419,10 +474,15 @@ def preview_order(
     approval_channel: str,
     now_utc: Optional[datetime] = None,
     is_eval: bool = False,
+    conversation_id: Optional[uuid.UUID] = None,
     extra_diet: Optional[str] = None,
     extra_allergens: Optional[list[str]] = None,
 ) -> OrderPreviewResponse:
-    """Validate cart, replace prior previews/confirmations, and issue confirmation if eligible."""
+    """Validate cart, replace prior previews/confirmations, and issue confirmation if eligible.
+
+    Conversation and ephemeral preview restrictions are enforced without mutating
+    or promoting constraints onto ``carts``.
+    """
     if not is_eval and approval_channel not in ("web_human", "pending"):
         raise OrderServiceError(
             "HUMAN_APPROVAL_REQUIRED",
@@ -432,30 +492,26 @@ def preview_order(
     now = _utcnow(now_utc)
     req_diet = merge_strictest_diet(extra_diet)
     req_allergens = merge_allergens(extra_allergens)
-    constraints_tightened = bool(req_diet is not None or req_allergens)
+    locked_cart_id: Optional[uuid.UUID] = None
     try:
+        # Lock strictly in carts -> cart_items -> conversations order.
         cart = db.execute(
             select(Cart).where(Cart.user_id == user_id).with_for_update()
         ).scalar_one_or_none()
-        if cart is None or cart.restaurant_id is None:
-            raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
-
-        items = _lock_cart_items(db, cart.id)
-        if not items:
-            raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
-
-        # Persist any stricter constraints supplied at preview time monotonically.
-        if req_diet is not None or req_allergens:
-            new_diet = merge_strictest_diet(cart.active_diet, req_diet)
-            new_allergens = merge_allergens(list(cart.active_allergens or []), req_allergens)
-            if new_diet != cart.active_diet or set(new_allergens) != set(cart.active_allergens or []):
-                cart.active_diet = new_diet
-                cart.active_allergens = new_allergens
-                db.flush()
-            else:
-                constraints_tightened = False
+        if cart is not None:
+            locked_cart_id = cart.id
+            items = _lock_cart_items(db, cart.id)
         else:
-            constraints_tightened = False
+            items = []
+
+        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
+            db, user_id, conversation_id
+        )
+        effective_extra_diet = merge_strictest_diet(conv_diet, req_diet)
+        effective_extra_allergens = merge_allergens(conv_allergens, req_allergens)
+
+        if cart is None or cart.restaurant_id is None or not items:
+            raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
 
         profile = get_profile_for_user(db, user_id)
         addr = _normalized_address(profile.delivery_address if profile else None)
@@ -479,7 +535,16 @@ def preview_order(
             price_drift,
             cross_contam,
             warnings,
-        ) = _validate_cart_for_checkout(db, user_id, cart, items, profile, now)
+        ) = _validate_cart_for_checkout(
+            db,
+            user_id,
+            cart,
+            items,
+            profile,
+            now,
+            extra_diet=effective_extra_diet,
+            extra_allergens=effective_extra_allergens,
+        )
 
         # Replace any previously outstanding preview sessions / unused confirmations for this cart.
         invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now)
@@ -543,6 +608,7 @@ def preview_order(
         return _build_preview_response(
             session_row=session_row,
             confirmation_id=confirmation_id,
+            conversation_id=conversation_id,
             rest_name=rest.name,
             preview_items=preview_items,
             eta_assumptions=eta.assumptions,
@@ -550,13 +616,9 @@ def preview_order(
             cross_contam=cross_contam,
             warnings=warnings,
         )
-    except OrderServiceError:
+    except OrderServiceError as exc:
         db.rollback()
-        # Preserve newly declared safety constraints atomically even when preview fails.
-        if constraints_tightened:
-            record_session_safety_constraints(
-                db, user_id, diet=req_diet, allergens=req_allergens
-            )
+        _invalidate_locked_cart_on_checkout_failure(db, locked_cart_id, exc, now)
         raise
     except Exception:
         db.rollback()
@@ -572,6 +634,7 @@ def acknowledge_preview(
     approval_channel: str,
     now_utc: Optional[datetime] = None,
     is_eval: bool = False,
+    conversation_id: Optional[uuid.UUID] = None,
 ) -> OrderPreviewResponse:
     """Record explicit independent acknowledgement(s) on a preview session."""
     if not is_eval and approval_channel != "web_human":
@@ -581,13 +644,22 @@ def acknowledge_preview(
             http_status=403,
         )
     now = _utcnow(now_utc)
+    resolved_conv_id = (
+        conversation_id
+        if conversation_id is not None
+        else getattr(req, "conversation_id", None)
+    )
+    locked_cart_id: Optional[uuid.UUID] = None
     try:
-        # Lock order: carts -> cart_items -> order_preview_sessions
+        # Lock order: carts -> cart_items -> order_preview_sessions -> conversations
         cart = db.execute(
             select(Cart).where(Cart.user_id == user_id).with_for_update()
         ).scalar_one_or_none()
         if cart is None:
+            _resolve_owned_conversation_safety(db, user_id, resolved_conv_id)
             raise OrderServiceError("PREVIEW_NOT_FOUND", "Preview session not found.", http_status=404)
+
+        locked_cart_id = cart.id
 
         items = _lock_cart_items(db, cart.id)
         session_row = db.execute(
@@ -599,6 +671,9 @@ def acknowledge_preview(
             )
             .with_for_update()
         ).scalar_one_or_none()
+        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
+            db, user_id, resolved_conv_id
+        )
 
         if session_row is None:
             raise OrderServiceError("PREVIEW_NOT_FOUND", "Preview session not found.", http_status=404)
@@ -643,7 +718,16 @@ def acknowledge_preview(
             price_drift,
             cross_contam,
             warnings,
-        ) = _validate_cart_for_checkout(db, user_id, cart, items, profile, now)
+        ) = _validate_cart_for_checkout(
+            db,
+            user_id,
+            cart,
+            items,
+            profile,
+            now,
+            extra_diet=conv_diet,
+            extra_allergens=conv_allergens,
+        )
 
         if total_paise != session_row.total_paise or cart.restaurant_id != session_row.restaurant_id:
             session_row.invalidated_at = now
@@ -693,6 +777,7 @@ def acknowledge_preview(
         return _build_preview_response(
             session_row=session_row,
             confirmation_id=confirmation_id,
+            conversation_id=resolved_conv_id,
             rest_name=rest.name,
             preview_items=preview_items,
             eta_assumptions=eta.assumptions,
@@ -700,8 +785,9 @@ def acknowledge_preview(
             cross_contam=cross_contam,
             warnings=warnings,
         )
-    except OrderServiceError:
+    except OrderServiceError as exc:
         db.rollback()
+        _invalidate_locked_cart_on_checkout_failure(db, locked_cart_id, exc, now)
         raise
     except Exception:
         db.rollback()
@@ -716,6 +802,7 @@ def place_order(
     caller_channel: str,
     now_utc: Optional[datetime] = None,
     is_eval: bool = False,
+    conversation_id: Optional[uuid.UUID] = None,
 ) -> OrderResponse:
     """Atomically place an order locked strictly in carts -> cart_items -> confirmations order."""
     if not is_eval and caller_channel != "web_human":
@@ -725,14 +812,24 @@ def place_order(
             http_status=403,
         )
     now = _utcnow(now_utc)
+    resolved_conv_id = (
+        conversation_id
+        if conversation_id is not None
+        else getattr(req, "conversation_id", None)
+    )
+    locked_cart_id: Optional[uuid.UUID] = None
     try:
+        # Lock order: carts -> cart_items -> confirmations -> conversations
         cart = db.execute(
             select(Cart).where(Cart.user_id == user_id).with_for_update()
         ).scalar_one_or_none()
         if cart is None:
+            _resolve_owned_conversation_safety(db, user_id, resolved_conv_id)
             raise OrderServiceError(
                 "CONFIRMATION_NOT_FOUND", "Confirmation not found.", http_status=404
             )
+
+        locked_cart_id = cart.id
 
         items = _lock_cart_items(db, cart.id)
         conf = db.execute(
@@ -744,6 +841,9 @@ def place_order(
             )
             .with_for_update()
         ).scalar_one_or_none()
+        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
+            db, user_id, resolved_conv_id
+        )
 
         if conf is None:
             raise OrderServiceError(
@@ -808,7 +908,16 @@ def place_order(
             _price_drift,
             _cross_contam,
             _warnings,
-        ) = _validate_cart_for_checkout(db, user_id, cart, items, profile, now)
+        ) = _validate_cart_for_checkout(
+            db,
+            user_id,
+            cart,
+            items,
+            profile,
+            now,
+            extra_diet=conv_diet,
+            extra_allergens=conv_allergens,
+        )
 
         if (
             total_paise != conf.total_paise
@@ -830,6 +939,12 @@ def place_order(
             raise OrderServiceError(
                 "CONFIRMATION_STALE",
                 "Order total now exceeds your budget without acknowledgement. Please request a fresh preview.",
+                http_status=409,
+            )
+        if total_paise > HIGH_VALUE_THRESHOLD_PAISE and not conf.high_value_acknowledged:
+            raise OrderServiceError(
+                "CONFIRMATION_STALE",
+                "High-value order requires explicit acknowledgement. Please request a fresh preview.",
                 http_status=409,
             )
 
@@ -873,11 +988,13 @@ def place_order(
         ]
         db.add_all(order_items)
 
-        # Mark confirmation used, clear cart, bump version, invalidate other previews/confirmations.
+        # Mark confirmation used, clear cart & temporary cart restrictions, bump version.
         conf.used_at = now
         for ci in items:
             db.delete(ci)
         cart.restaurant_id = None
+        cart.active_diet = None
+        cart.active_allergens = []
         cart.version = cart.version + 1
         cart.updated_at = now
         invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now)
@@ -899,8 +1016,9 @@ def place_order(
             raise
 
         return _to_order_response(order, order_items, now)
-    except OrderServiceError:
+    except OrderServiceError as exc:
         db.rollback()
+        _invalidate_locked_cart_on_checkout_failure(db, locked_cart_id, exc, now)
         raise
     except Exception:
         db.rollback()

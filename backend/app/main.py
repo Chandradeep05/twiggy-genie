@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp
 
 from app.api.health import router as health_router
 from app.api.routes_cart import router as cart_router
@@ -22,6 +25,29 @@ from app.db.session import get_session_factory
 from app.logging import RequestIDMiddleware, configure_logging
 from app.mcp.auth import MCPAuthASGIMiddleware
 from app.mcp.server import create_mcp_server
+
+
+logger = logging.getLogger("twiggy.app")
+
+
+class _CORSOuterFastAPI(FastAPI):
+    """FastAPI subclass placing RequestID and CORS outside Starlette's ServerErrorMiddleware."""
+
+    def __init__(self, *args: Any, cors_origins: list[str], **kwargs: Any) -> None:
+        self._cors_origins = cors_origins
+        super().__init__(*args, **kwargs)
+
+    def build_middleware_stack(self) -> ASGIApp:
+        app_stack = super().build_middleware_stack()
+        with_req_id = RequestIDMiddleware(app_stack)
+        return CORSMiddleware(
+            with_req_id,
+            allow_origins=self._cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["X-Request-ID"],
+        )
 
 
 def create_app(
@@ -45,21 +71,26 @@ def create_app(
         async with mcp_server.session_manager.run():
             yield
 
-    app = FastAPI(
+    app = _CORSOuterFastAPI(
         title="Twiggy Genie API",
         version="0.1.0",
         description="Twiggy Genie modular monolith API and Streamable HTTP MCP server.",
         lifespan=lifespan,
+        cors_origins=settings.cors_origins_list,
     )
 
-    app.add_middleware(RequestIDMiddleware)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        logger.error("unhandled_application_error error_type=%s", type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An unexpected internal error occurred.",
+                }
+            },
+        )
 
     app.include_router(health_router)
     app.include_router(profile_router)

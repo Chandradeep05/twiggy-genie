@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import uuid
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -15,6 +17,7 @@ from app.schemas.order import (
     OrderListResponse,
     OrderPlaceRequest,
     OrderPreviewAcknowledgeRequest,
+    OrderPreviewRequest,
     OrderPreviewResponse,
     OrderResponse,
 )
@@ -61,13 +64,21 @@ def _internal_order_error(exc: Exception) -> HTTPException:
 
 @router.post("/preview", response_model=OrderPreviewResponse, responses=_ERROR_RESPONSES)
 def post_order_preview(
+    payload: Optional[OrderPreviewRequest] = None,
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderPreviewResponse:
     is_eval = user.auth_method == "opaque_token" and user.is_eval
     channel = "eval_mcp" if is_eval else ("web_human" if user.auth_method == "supabase_jwt" else "pending")
+    conversation_id = payload.conversation_id if payload is not None else None
     try:
-        return preview_order(db, user.user_id, is_eval=is_eval, approval_channel=channel)
+        return preview_order(
+            db,
+            user.user_id,
+            is_eval=is_eval,
+            approval_channel=channel,
+            conversation_id=conversation_id,
+        )
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
     except Exception as exc:
@@ -95,6 +106,7 @@ def post_order_preview_acknowledge(
             payload,
             is_eval=is_eval,
             approval_channel=channel,
+            conversation_id=payload.conversation_id,
         )
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
@@ -111,7 +123,14 @@ def post_order_confirm(
     is_eval = user.auth_method == "opaque_token" and user.is_eval
     channel = "eval_mcp" if is_eval else ("web_human" if user.auth_method == "supabase_jwt" else "mcp")
     try:
-        return place_order(db, user.user_id, payload, is_eval=is_eval, caller_channel=channel)
+        return place_order(
+            db,
+            user.user_id,
+            payload,
+            is_eval=is_eval,
+            caller_channel=channel,
+            conversation_id=payload.conversation_id,
+        )
     except OrderServiceError as exc:
         raise _map_order_error(exc) from exc
     except Exception as exc:

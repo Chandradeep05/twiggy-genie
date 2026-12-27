@@ -452,4 +452,196 @@ describe("OrderPreviewDrawer & OrderPreviewContext", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Confirm & Place Order" })).toBeDisabled();
   });
+
+  it("propagates active conversation_id to preview, acknowledge, and confirm, and marks stale on switch", async () => {
+    const CONV_A = "55555555-5555-4555-8555-555555555555";
+    const CONV_B = "66666666-6666-4666-8666-666666666666";
+
+    function ConversationHarness() {
+      const { openPreview, setActiveConversationId } = useOrderPreview();
+      return (
+        <>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_A)}>
+            Set Conv A
+          </button>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_B)}>
+            Set Conv B
+          </button>
+          <button type="button" onClick={() => void openPreview()}>
+            Open Active Preview
+          </button>
+          <OrderPreviewDrawer />
+        </>
+      );
+    }
+
+    previewOrderMock.mockResolvedValue(
+      makePreview({
+        confirmation_id: null,
+        conversation_id: CONV_A,
+        budget_exceeded: true,
+        required_acknowledgements: ["BUDGET_EXCEEDED"],
+      })
+    );
+    acknowledgePreviewMock.mockResolvedValue(
+      makePreview({
+        confirmation_id: CONF_ID,
+        conversation_id: CONV_A,
+        budget_exceeded: true,
+        budget_acknowledged: true,
+        required_acknowledgements: [],
+      })
+    );
+    confirmOrderMock.mockResolvedValue(makeOrder());
+
+    render(
+      <OrderPreviewProvider>
+        <ConversationHarness />
+      </OrderPreviewProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv A" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Active Preview" }));
+
+    expect(await screen.findByText("Spice Route")).toBeInTheDocument();
+    expect(previewOrderMock).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: CONV_A })
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /budget/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge & Continue" }));
+    await waitFor(() =>
+      expect(acknowledgePreviewMock).toHaveBeenCalledWith(
+        PREVIEW_ID,
+        expect.objectContaining({
+          acknowledge_budget_exceeded: true,
+          conversation_id: CONV_A,
+        }),
+        expect.any(AbortSignal)
+      )
+    );
+
+    const confirmBtn = screen.getByRole("button", { name: "Confirm & Place Order" });
+    await waitFor(() => expect(confirmBtn).not.toBeDisabled());
+
+    // Switching conversations invalidates an open preview
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv B" }));
+    expect(await screen.findByText(/Active conversation changed/i)).toBeInTheDocument();
+    expect(confirmBtn).toBeDisabled();
+
+    // Confirming while Conv A preview was active uses CONV_A when not stale
+    previewOrderMock.mockResolvedValueOnce(
+      makePreview({ confirmation_id: CONF_ID, conversation_id: CONV_A })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv A" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Active Preview" }));
+    const confirmBtn2 = await screen.findByRole("button", { name: "Confirm & Place Order" });
+    await waitFor(() => expect(confirmBtn2).not.toBeDisabled());
+    fireEvent.click(confirmBtn2);
+    await waitFor(() =>
+      expect(confirmOrderMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          confirmation_id: CONF_ID,
+          conversation_id: CONV_A,
+        }),
+        expect.any(AbortSignal)
+      )
+    );
+  });
+
+  it("aborts in-flight loading preview when active conversation changes mid-request", async () => {
+    const CONV_A = "55555555-5555-4555-8555-555555555555";
+    const CONV_B = "66666666-6666-4666-8666-666666666666";
+    let resolveConvA!: (value: OrderPreviewResponse) => void;
+
+    function RaceHarness() {
+      const { openPreview, setActiveConversationId } = useOrderPreview();
+      return (
+        <>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_A)}>
+            Set Conv A
+          </button>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_B)}>
+            Set Conv B
+          </button>
+          <button type="button" onClick={() => void openPreview()}>
+            Open Active Preview
+          </button>
+          <OrderPreviewDrawer />
+        </>
+      );
+    }
+
+    previewOrderMock.mockImplementationOnce(
+      () =>
+        new Promise<OrderPreviewResponse>((resolve) => {
+          resolveConvA = resolve;
+        })
+    );
+
+    render(
+      <OrderPreviewProvider>
+        <RaceHarness />
+      </OrderPreviewProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv A" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Active Preview" }));
+    expect(await screen.findByLabelText("Loading order preview")).toBeInTheDocument();
+
+    // Switching to Conv B while Conv A is loading aborts/closes loading drawer cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv B" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Even if Conv A's promise resolves later, drawer must NOT reopen with Conv A!
+    await act(async () => {
+      resolveConvA(makePreview({ confirmation_id: CONF_ID, conversation_id: CONV_A }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("closes pre-load error drawer when active conversation changes", async () => {
+    const CONV_A = "55555555-5555-4555-8555-555555555555";
+    const CONV_B = "66666666-6666-4666-8666-666666666666";
+
+    function ErrorHarness() {
+      const { openPreview, setActiveConversationId } = useOrderPreview();
+      return (
+        <>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_A)}>
+            Set Conv A
+          </button>
+          <button type="button" onClick={() => setActiveConversationId?.(CONV_B)}>
+            Set Conv B
+          </button>
+          <button type="button" onClick={() => void openPreview()}>
+            Open Active Preview
+          </button>
+          <OrderPreviewDrawer />
+        </>
+      );
+    }
+
+    previewOrderMock.mockRejectedValueOnce(
+      new ApiError({
+        status: 422,
+        code: "ALLERGEN_CONFLICT",
+        message: "Blocked by dairy allergy",
+      })
+    );
+
+    render(
+      <OrderPreviewProvider>
+        <ErrorHarness />
+      </OrderPreviewProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv A" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Active Preview" }));
+    expect(await screen.findByText("Blocked by dairy allergy")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Set Conv B" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 });

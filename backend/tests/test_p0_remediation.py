@@ -1039,15 +1039,14 @@ def test_package_a_constraint_recording_keeps_version_zero_and_occ(p0_pg_factory
             _cleanup_user(db, u.id)
 
 
-def test_package_a_preview_failure_persists_new_constraints(p0_pg_factory):
+def test_package_a_preview_failure_does_not_mutate_cart_constraints(p0_pg_factory):
     factory, _ = p0_pg_factory
     with factory() as db:
         u_empty = _make_user(db, is_eval=False, diet="nonveg", allergens=[], address="1 Empty St")
         u_no_addr = _make_user(db, is_eval=False, diet="nonveg", allergens=[], address=None)
         u_valid = _make_user(db, is_eval=False, diet="nonveg", allergens=[], address="2 Valid St")
         try:
-            # A. Empty cart (no cart row yet) + preview_order(extra_allergens) fails CART_EMPTY,
-            #    yet constraints persist and virtual version stays 0.
+            # A. Empty cart + preview_order(extra_allergens) fails CART_EMPTY without creating/mutating cart.
             with pytest.raises(OrderServiceError) as exc_empty:
                 preview_order(
                     db,
@@ -1059,11 +1058,12 @@ def test_package_a_preview_failure_persists_new_constraints(p0_pg_factory):
                 )
             assert exc_empty.value.code == "CART_EMPTY"
             c_empty = view_cart(db, u_empty.id)
+            assert c_empty.cart_id is None
             assert c_empty.version == 0
-            assert c_empty.active_diet == "veg"
-            assert c_empty.active_allergens == ["peanut"]
+            assert c_empty.active_diet is None
+            assert c_empty.active_allergens == []
 
-            # B. Missing address fails DELIVERY_ADDRESS_REQUIRED, yet constraints persist.
+            # B. Missing address fails DELIVERY_ADDRESS_REQUIRED without mutating cart restrictions.
             mutate_cart(
                 db,
                 u_no_addr.id,
@@ -1080,13 +1080,11 @@ def test_package_a_preview_failure_persists_new_constraints(p0_pg_factory):
                 )
             assert exc_na.value.code == "DELIVERY_ADDRESS_REQUIRED"
             c_na = view_cart(db, u_no_addr.id)
-            assert c_na.active_diet == "jain"
-            assert "dairy" in c_na.active_allergens
-            assert c_na.has_stale_items is True
-            assert "ALLERGEN_CONFLICT" in c_na.stale_reasons
+            assert c_na.active_diet is None
+            assert c_na.active_allergens == []
 
-            # C. Valid preview issues confirmation; failing preview with stricter allergen
-            #    persists constraint AND invalidates prior confirmation.
+            # C. Valid preview issues confirmation; failing preview with stricter allergen rejects
+            #    AND invalidates prior confirmation without mutating cart state (P0-3).
             mutate_cart(
                 db,
                 u_valid.id,
@@ -1105,7 +1103,7 @@ def test_package_a_preview_failure_persists_new_constraints(p0_pg_factory):
                 )
             assert exc_conf.value.code == "ALLERGEN_CONFLICT"
             c_valid = view_cart(db, u_valid.id)
-            assert "dairy" in c_valid.active_allergens
+            assert c_valid.active_allergens == []
 
             with pytest.raises(OrderServiceError) as exc_stale:
                 place_order(

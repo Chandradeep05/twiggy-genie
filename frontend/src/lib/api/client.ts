@@ -274,9 +274,21 @@ export class ApiClient {
     );
   }
 
-  previewOrder(signal?: AbortSignal): Promise<OrderPreviewResponse> {
+  previewOrder(
+    signalOrOptions?: AbortSignal | { conversationId?: string | null; signal?: AbortSignal }
+  ): Promise<OrderPreviewResponse> {
+    const isSignal =
+      signalOrOptions !== undefined &&
+      typeof (signalOrOptions as AbortSignal).aborted === "boolean";
+    const signal = isSignal
+      ? (signalOrOptions as AbortSignal)
+      : (signalOrOptions as { signal?: AbortSignal } | undefined)?.signal;
+    const conversationId = isSignal
+      ? undefined
+      : (signalOrOptions as { conversationId?: string | null } | undefined)?.conversationId;
     return this.request<OrderPreviewResponse>("/api/orders/preview", {
       method: "POST",
+      body: conversationId ? { conversation_id: conversationId } : undefined,
       signal,
       nonIdempotent: true,
       validate: isOrderPreviewResponse,

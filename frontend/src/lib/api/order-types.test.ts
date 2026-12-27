@@ -105,6 +105,7 @@ describe("order-types validators", () => {
     expect(isOrderPreviewResponse(makePreview())).toBe(true);
     expect(isOrderPreviewResponse(makePreview({ confirmation_id: CONF_ID, required_acknowledgements: [] }))).toBe(true);
     expect(isOrderPreviewResponse(makePreview({ preview_session_id: "not-a-uuid" }))).toBe(false);
+    expect(isOrderPreviewResponse(makePreview({ conversation_id: "not-a-uuid" }))).toBe(false);
     expect(isOrderPreviewResponse(makePreview({ total_paise: 430.5 }))).toBe(false);
     expect(isOrderPreviewResponse(makePreview({ required_acknowledgements: ["UNKNOWN_ACK"] }))).toBe(false);
   });
@@ -197,11 +198,15 @@ describe("ApiClient order methods", () => {
     });
   });
 
-  it("supports preview, acknowledge, list, get, and AbortSignal cancellation", async () => {
+  it("supports preview with optional conversation_id/signal/no-args, acknowledge, confirm, and cancel", async () => {
+    const CONV_ID = "55555555-5555-4555-8555-555555555555";
     const fetchImpl = vi
       .fn()
+      .mockResolvedValueOnce(jsonResponse(makePreview({ conversation_id: CONV_ID })))
       .mockResolvedValueOnce(jsonResponse(makePreview()))
-      .mockResolvedValueOnce(jsonResponse(makePreview({ confirmation_id: CONF_ID, required_acknowledgements: [] })))
+      .mockResolvedValueOnce(jsonResponse(makePreview()))
+      .mockResolvedValueOnce(jsonResponse(makePreview({ confirmation_id: CONF_ID, conversation_id: CONV_ID, required_acknowledgements: [] })))
+      .mockResolvedValueOnce(jsonResponse(makeOrder()))
       .mockResolvedValueOnce(
         jsonResponse({ items: [makeOrder()], pagination: { page: 1, page_size: 20, total: 1, total_pages: 1 } })
       )
@@ -213,14 +218,40 @@ describe("ApiClient order methods", () => {
       auth: { getAccessToken: async () => "jwt", refreshAccessToken: async () => null, onAuthExpired: vi.fn() },
     });
 
-    const p1 = await client.previewOrder();
+    const p1 = await client.previewOrder({ conversationId: CONV_ID });
     expect(p1.required_acknowledgements).toEqual(["BUDGET_EXCEEDED"]);
+    expect(p1.conversation_id).toBe(CONV_ID);
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body as string)).toEqual({
+      conversation_id: CONV_ID,
+    });
+
+    // No-args and AbortSignal forms remain backwards-compatible without sending conversation_id
+    await client.previewOrder();
+    await client.previewOrder(new AbortController().signal);
+    expect(fetchImpl.mock.calls[1][1].body).toBeUndefined();
+    expect(fetchImpl.mock.calls[2][1].body).toBeUndefined();
 
     const p2 = await client.acknowledgePreview(PREVIEW_ID, {
       acknowledge_budget_exceeded: true,
       acknowledge_high_value: false,
+      conversation_id: CONV_ID,
     });
     expect(p2.confirmation_id).toBe(CONF_ID);
+    expect(JSON.parse(fetchImpl.mock.calls[3][1].body as string)).toEqual({
+      acknowledge_budget_exceeded: true,
+      acknowledge_high_value: false,
+      conversation_id: CONV_ID,
+    });
+
+    const ord = await client.confirmOrder({
+      confirmation_id: CONF_ID,
+      conversation_id: CONV_ID,
+    });
+    expect(ord.id).toBe(ORDER_ID);
+    expect(JSON.parse(fetchImpl.mock.calls[4][1].body as string)).toEqual({
+      confirmation_id: CONF_ID,
+      conversation_id: CONV_ID,
+    });
 
     const list = await client.listOrders(1, 20);
     expect(list.items[0].id).toBe(ORDER_ID);

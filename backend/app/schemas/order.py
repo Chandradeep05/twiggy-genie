@@ -44,6 +44,7 @@ OrderErrorCode = Literal[
     "INVALID_ORDER_TIMING",
     "DELIVERY_ADDRESS_REQUIRED",
     "HUMAN_APPROVAL_REQUIRED",
+    "CONVERSATION_NOT_FOUND",
     "FORBIDDEN",
 ]
 
@@ -57,6 +58,14 @@ class OrderErrorDetail(BaseModel):
     details: dict[str, str | int | bool | None] = Field(default_factory=dict)
 
 
+class OrderPreviewRequest(BaseModel):
+    """Optional checkout preview context binding an active owned conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: Optional[uuid.UUID] = None
+
+
 class OrderPreviewAcknowledgeRequest(BaseModel):
     """Independent acknowledgement flags for a specific preview session."""
 
@@ -64,6 +73,7 @@ class OrderPreviewAcknowledgeRequest(BaseModel):
 
     acknowledge_budget_exceeded: bool = False
     acknowledge_high_value: bool = False
+    conversation_id: Optional[uuid.UUID] = None
 
 
 class OrderPlaceRequest(BaseModel):
@@ -72,6 +82,7 @@ class OrderPlaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmation_id: uuid.UUID
+    conversation_id: Optional[uuid.UUID] = None
     customer_instructions: Optional[str] = Field(
         default=None,
         max_length=MAX_CUSTOMER_INSTRUCTIONS_LENGTH,
@@ -104,6 +115,7 @@ class OrderPreviewResponse(BaseModel):
 
     preview_session_id: uuid.UUID
     confirmation_id: Optional[uuid.UUID] = None
+    conversation_id: Optional[uuid.UUID] = None
     cart_version: StrictInt = Field(..., ge=1)
     restaurant_id: str
     restaurant_name: str

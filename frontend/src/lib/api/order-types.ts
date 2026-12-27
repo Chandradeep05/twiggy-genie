@@ -46,15 +46,22 @@ export type OrderErrorCode =
   | "INVALID_ORDER_TIMING"
   | "DELIVERY_ADDRESS_REQUIRED"
   | "HUMAN_APPROVAL_REQUIRED"
+  | "CONVERSATION_NOT_FOUND"
   | "FORBIDDEN";
+
+export interface OrderPreviewRequest {
+  conversation_id?: string | null;
+}
 
 export interface OrderPreviewAcknowledgeRequest {
   acknowledge_budget_exceeded: boolean;
   acknowledge_high_value: boolean;
+  conversation_id?: string | null;
 }
 
 export interface OrderPlaceRequest {
   confirmation_id: string;
+  conversation_id?: string | null;
   customer_instructions?: string | null;
 }
 
@@ -74,6 +81,7 @@ export interface OrderPreviewItemResponse {
 export interface OrderPreviewResponse {
   preview_session_id: string;
   confirmation_id: string | null;
+  conversation_id?: string | null;
   cart_version: number;
   restaurant_id: string;
   restaurant_name: string;
@@ -162,6 +170,7 @@ const ORDER_ERROR_CODES: ReadonlySet<string> = new Set<OrderErrorCode>([
   "INVALID_ORDER_TIMING",
   "DELIVERY_ADDRESS_REQUIRED",
   "HUMAN_APPROVAL_REQUIRED",
+  "CONVERSATION_NOT_FOUND",
   "FORBIDDEN",
 ]);
 
@@ -216,6 +225,7 @@ export function isOrderPreviewResponse(value: unknown): value is OrderPreviewRes
   return (
     isUuid(v.preview_session_id) &&
     (v.confirmation_id === null || isUuid(v.confirmation_id)) &&
+    (v.conversation_id === undefined || v.conversation_id === null || isUuid(v.conversation_id)) &&
     isPosInt(v.cart_version) &&
     typeof v.restaurant_id === "string" &&
     typeof v.restaurant_name === "string" &&

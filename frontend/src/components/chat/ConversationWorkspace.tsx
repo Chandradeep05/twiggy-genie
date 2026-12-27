@@ -62,7 +62,7 @@ export function ConversationWorkspace({
   const router = useRouter();
   const { user, isLoading: authLoading, apiClient, signOut } = useAuth();
   const { handleSseCartUpdated } = useCart();
-  const { openPreview } = useOrderPreview();
+  const { openPreview, setActiveConversationId } = useOrderPreview();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
@@ -99,6 +99,13 @@ export function ConversationWorkspace({
 
   currentUserIdRef.current = user?.id ?? null;
   activeConversationIdRef.current = activeConversation?.id ?? null;
+
+  useEffect(() => {
+    setActiveConversationId?.(activeConversation?.id ?? initialConversationId ?? null);
+    return () => {
+      setActiveConversationId?.(null);
+    };
+  }, [activeConversation?.id, initialConversationId, setActiveConversationId]);
 
   // Clear all conversation state on logout or account switch so nothing leaks across users.
   useEffect(() => {
@@ -162,6 +169,10 @@ export function ConversationWorkspace({
 
   const openConversation = useCallback(
     async (conversationId: string, signal?: AbortSignal) => {
+      if (activeConversationIdRef.current && activeConversationIdRef.current !== conversationId) {
+        setActiveConversation(null);
+        activeConversationIdRef.current = conversationId;
+      }
       setIsLoadingConversation(true);
       setConversationError(null);
       try {
@@ -849,7 +860,11 @@ export function ConversationWorkspace({
                               type="button"
                               size="sm"
                               variant="secondary"
-                              onClick={() => void openPreview()}
+                              onClick={() =>
+                                void openPreview(
+                                  activeConversation?.id ?? initialConversationId ?? null
+                                )
+                              }
                             >
                               Review & Confirm Order
                             </Button>
