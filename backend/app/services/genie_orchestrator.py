@@ -39,12 +39,13 @@ from app.db.conversation_primitives import (
     release_turn_lease,
     renew_turn_lease,
 )
-from app.db.models import ConversationMessage
-from app.services.cart_service import record_session_safety_constraints, view_cart
+from app.db.models import Conversation, ConversationMessage
+from app.services.cart_service import record_conversation_safety_constraints, view_cart
 from app.services.conversation_service import (
     build_system_prompt,
     decode_tool_result_payload,
     encode_tool_result_payload,
+    get_conversation_owned,
     load_turn_trimmed_history,
 )
 from app.services.profile_service import get_profile_for_user
@@ -182,16 +183,17 @@ class GenieOrchestrator:
             if content:
                 ext_diet, ext_allergens = extract_constraints_from_text(content)
                 if ext_diet is not None or ext_allergens:
-                    record_session_safety_constraints(
+                    record_conversation_safety_constraints(
                         db,
                         user_id,
+                        conversation_id,
                         diet=ext_diet,
                         allergens=ext_allergens,
-                        conversation_id=conversation_id,
                     )
             profile = get_profile_for_user(db, user_id)
             cart = view_cart(db, user_id)
-            sys_prompt = build_system_prompt(profile, cart)
+            conv: Conversation | None = get_conversation_owned(db, conversation_id, user_id)
+            sys_prompt = build_system_prompt(profile, cart, conv)
             history = load_turn_trimmed_history(db, conversation_id)
             return [ProviderMessage(role="system", content=sys_prompt), *history]
         finally:

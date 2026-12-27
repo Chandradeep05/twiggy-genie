@@ -80,6 +80,8 @@ export interface CartResponse {
   has_stale_items: boolean;
   stale_reasons: string[];
   cross_contamination_warning: boolean;
+  active_diet?: string | null;
+  active_allergens?: string[];
   warnings: string[];
   idempotent_replay: boolean;
 }
@@ -154,6 +156,10 @@ export function isCartResponse(value: unknown): value is CartResponse {
     Array.isArray(v.stale_reasons) &&
     v.stale_reasons.every((r) => typeof r === "string") &&
     typeof v.cross_contamination_warning === "boolean" &&
+    (v.active_diet === undefined || v.active_diet === null || typeof v.active_diet === "string") &&
+    (v.active_allergens === undefined ||
+      (Array.isArray(v.active_allergens) &&
+        v.active_allergens.every((a) => typeof a === "string"))) &&
     Array.isArray(v.warnings) &&
     v.warnings.every((w) => typeof w === "string") &&
     typeof v.idempotent_replay === "boolean"

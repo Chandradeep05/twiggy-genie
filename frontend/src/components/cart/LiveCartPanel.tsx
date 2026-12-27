@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState } from "react";
-import { AlertTriangle, Clock, RefreshCw, ShoppingBag, Trash2 } from "lucide-react";
+import Link from "next/link";
+import { AlertTriangle, Clock, RefreshCw, ShieldCheck, ShoppingBag, Trash2, X } from "lucide-react";
 import { useCart } from "@/contexts/CartContext";
 import { useOrderPreview } from "@/contexts/OrderPreviewContext";
 import { formatPaise } from "@/lib/format";
@@ -15,6 +16,7 @@ export function LiveCartPanel({ onReviewOrder }: { onReviewOrder?: () => void } 
     setItemQuantity,
     removeItem,
     clearCart,
+    clearCartRestrictions,
     dismissMutationError,
   } = useCart();
   const { openPreview } = useOrderPreview();
@@ -25,6 +27,9 @@ export function LiveCartPanel({ onReviewOrder }: { onReviewOrder?: () => void } 
   const isRefreshing = status === "refreshing";
   const isLoading = status === "loading" && cart === null;
   const hasItems = cart !== null && cart.items.length > 0;
+  const hasTempCartRestrictions = Boolean(
+    cart && (cart.active_diet || (cart.active_allergens && cart.active_allergens.length > 0))
+  );
 
   async function handleConfirmClear() {
     setConfirmingClear(false);
@@ -58,6 +63,47 @@ export function LiveCartPanel({ onReviewOrder }: { onReviewOrder?: () => void } 
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-4">
+        {hasTempCartRestrictions && cart && (
+          <div
+            data-testid="cart-temp-restrictions"
+            className="mb-3 rounded-[var(--radius-control)] border border-border bg-canvas p-3 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="flex items-center gap-1.5 font-semibold text-ink">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-brand" aria-hidden="true" />
+                  Temporary Cart Restrictions
+                </p>
+                <p className="mt-1 text-ink-secondary">
+                  {cart.active_diet ? `Diet: ${cart.active_diet}` : "Diet: account default"}
+                  {cart.active_allergens && cart.active_allergens.length > 0
+                    ? ` · Allergens: ${cart.active_allergens.join(", ")}`
+                    : ""}
+                </p>
+                <p className="mt-0.5 text-[11px] text-ink-muted">
+                  Applies to this cart only. Permanent rules live in{" "}
+                  <Link href="/profile" className="font-medium text-brand underline">
+                    Profile
+                  </Link>
+                  .
+                </p>
+              </div>
+              {clearCartRestrictions && (
+                <button
+                  type="button"
+                  disabled={isMutating}
+                  aria-label="Clear temporary cart restrictions"
+                  onClick={() => void clearCartRestrictions()}
+                  className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded border border-border bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink disabled:opacity-50"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {mutationError && (
           <div className="mb-3">
             <BannerAlert tone="error">

@@ -85,10 +85,12 @@ export function ConversationWorkspace({
   } | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
+  const [isClearingRestrictions, setIsClearingRestrictions] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const currentUserIdRef = useRef<string | null>(user?.id ?? null);
+  const activeConversationIdRef = useRef<string | null>(activeConversation?.id ?? null);
   const prevUserIdRef = useRef<string | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const mobileDrawerRef = useRef<HTMLElement | null>(null);
@@ -96,6 +98,7 @@ export function ConversationWorkspace({
   useDialogFocusTrap(mobileMenuOpen, mobileDrawerRef, () => setMobileMenuOpen(false));
 
   currentUserIdRef.current = user?.id ?? null;
+  activeConversationIdRef.current = activeConversation?.id ?? null;
 
   // Clear all conversation state on logout or account switch so nothing leaks across users.
   useEffect(() => {
@@ -105,6 +108,7 @@ export function ConversationWorkspace({
       abortRef.current = null;
       listAbortRef.current?.abort();
       listAbortRef.current = null;
+      activeConversationIdRef.current = null;
       setConversations([]);
       setActiveConversation(null);
       setTurns([]);
@@ -263,6 +267,7 @@ export function ConversationWorkspace({
         }
         targetConversation = created;
         targetConversationId = created.id;
+        activeConversationIdRef.current = created.id;
         setActiveConversation(created);
         setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
         // Update the URL without triggering a Next.js App Router remount, which would
@@ -408,6 +413,19 @@ export function ConversationWorkspace({
       }
 
       void loadConversations();
+      if (targetConversationId) {
+        try {
+          const refreshed = await apiClient.getConversation(targetConversationId);
+          if (
+            currentUserIdRef.current === requestUserId &&
+            activeConversationIdRef.current === targetConversationId
+          ) {
+            setActiveConversation(refreshed.conversation);
+          }
+        } catch {
+          // Non-fatal: active restriction pill sync best-effort.
+        }
+      }
     } catch (err) {
       if (currentUserIdRef.current !== requestUserId) return;
       if (err instanceof ApiError && err.code === "REQUEST_ABORTED") {
@@ -682,6 +700,67 @@ export function ConversationWorkspace({
         <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
           {statusAnnouncement}
         </div>
+
+        {activeConversation &&
+          (activeConversation.constraint_diet ||
+            (activeConversation.constraint_allergens?.length ?? 0) > 0) && (
+            <div
+              data-testid="conversation-temp-restrictions"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-brand-soft/40 px-4 py-2 text-xs sm:px-6"
+            >
+              <span className="text-ink-secondary">
+                <strong className="font-semibold text-ink">Temporary chat restrictions</strong>{" "}
+                (this conversation only):{" "}
+                {[
+                  activeConversation.constraint_diet
+                    ? `diet=${activeConversation.constraint_diet}`
+                    : null,
+                  activeConversation.constraint_allergens &&
+                  activeConversation.constraint_allergens.length > 0
+                    ? `allergens=${activeConversation.constraint_allergens.join(", ")}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+              <button
+                type="button"
+                disabled={isClearingRestrictions}
+                onClick={async () => {
+                  const reqUserId = user?.id ?? null;
+                  const targetConvId = activeConversation.id;
+                  setIsClearingRestrictions(true);
+                  try {
+                    const updated = await apiClient.clearConversationRestrictions(
+                      targetConvId
+                    );
+                    if (
+                      currentUserIdRef.current === reqUserId &&
+                      activeConversationIdRef.current === targetConvId
+                    ) {
+                      setActiveConversation(updated);
+                    }
+                  } catch (err) {
+                    if (
+                      currentUserIdRef.current === reqUserId &&
+                      activeConversationIdRef.current === targetConvId
+                    ) {
+                      setConversationError(
+                        err instanceof Error
+                          ? err.message
+                          : "Could not clear conversation restrictions."
+                      );
+                    }
+                  } finally {
+                    setIsClearingRestrictions(false);
+                  }
+                }}
+                className="min-h-7 rounded border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink disabled:opacity-50"
+              >
+                {isClearingRestrictions ? "Clearing..." : "Clear chat restrictions"}
+              </button>
+            </div>
+          )}
 
         <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
           <div className="mx-auto max-w-3xl space-y-6">

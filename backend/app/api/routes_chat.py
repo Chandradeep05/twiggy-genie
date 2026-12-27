@@ -12,6 +12,8 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
+import anyio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -34,7 +36,7 @@ from app.schemas.chat import (
     ConversationMessageResponse,
     ConversationResponse,
 )
-from app.services.cart_service import view_cart
+from app.services.cart_service import clear_conversation_safety_constraints, view_cart
 from app.services.conversation_service import (
     create_conversation,
     decode_tool_result_payload,
@@ -82,6 +84,8 @@ def _to_conv_response(conv: Conversation) -> ConversationResponse:
         id=conv.id,
         title=conv.title,
         active_turn_id=conv.active_turn_id,
+        constraint_diet=conv.constraint_diet,
+        constraint_allergens=list(conv.constraint_allergens or []),
         created_at=conv.created_at,
         updated_at=conv.updated_at,
     )
@@ -261,6 +265,32 @@ def delete_conversation(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.delete("/{conversation_id}/restrictions", response_model=ConversationResponse)
+def delete_conversation_restrictions(
+    conversation_id: uuid.UUID,
+    clear_diet: bool = Query(default=True),
+    clear_allergens: bool = Query(default=True),
+    allergen: list[str] | None = Query(default=None),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationResponse:
+    """Explicitly retract temporary restrictions stored on the owned conversation."""
+    conv = clear_conversation_safety_constraints(
+        db,
+        user.user_id,
+        conversation_id,
+        clear_diet=clear_diet,
+        clear_allergens=clear_allergens,
+        remove_allergens=allergen,
+    )
+    if conv is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "CONVERSATION_NOT_FOUND", "message": "Conversation not found."},
+        )
+    return _to_conv_response(conv)
+
+
 @router.post("/{conversation_id}/messages")
 async def post_conversation_message(
     conversation_id: uuid.UUID,
@@ -271,8 +301,11 @@ async def post_conversation_message(
     provider: AIProvider = Depends(get_genie_provider),
     session_factory: Any = Depends(get_session_factory_dep),
 ) -> StreamingResponse:
-    with session_factory() as precheck_db:
-        _precheck_conversation_turn(precheck_db, conversation_id, user.user_id, payload)
+    def _run_precheck() -> None:
+        with session_factory() as precheck_db:
+            _precheck_conversation_turn(precheck_db, conversation_id, user.user_id, payload)
+
+    await anyio.to_thread.run_sync(_run_precheck)
 
     orchestrator = GenieOrchestrator(
         provider=provider,

@@ -223,7 +223,11 @@ def load_turn_trimmed_history(
     return rows_to_provider_messages(selected)
 
 
-def build_system_prompt(profile: Profile | None, cart: CartResponse) -> str:
+def build_system_prompt(
+    profile: Profile | None,
+    cart: CartResponse,
+    conversation: Conversation | None = None,
+) -> str:
     """Build untrusted-data-safe system grounding from live authoritative backend state."""
     profile_summary = {
         "diet": profile.diet if profile else "nonveg",
@@ -231,7 +235,13 @@ def build_system_prompt(profile: Profile | None, cart: CartResponse) -> str:
         "city": profile.city if profile else None,
         "default_budget_paise": profile.default_budget_paise if profile else None,
     }
-    session_constraints = {
+    conversation_constraints = {
+        "temporary_diet": conversation.constraint_diet if conversation is not None else None,
+        "temporary_allergens": (
+            list(conversation.constraint_allergens or []) if conversation is not None else []
+        ),
+    }
+    cart_constraints = {
         "active_diet": cart.active_diet,
         "active_allergens": list(cart.active_allergens or []),
     }
@@ -260,7 +270,11 @@ def build_system_prompt(profile: Profile | None, cart: CartResponse) -> str:
         "'Seafood', 'Desserts']. Use dish_query ONLY for specific dish names or meaningful dish "
         "substrings (e.g., 'chicken biryani', 'prawn curry', 'fried rice'); NEVER put meal-time "
         "words ('lunch', 'dinner'), generic adjectives ('light', 'spicy', 'healthy'), category "
-        "words ('dessert' — use cuisine='Desserts'), or restaurant names in dish_query.\n"
+        "words ('dessert' — use cuisine='Desserts'), or restaurant names in dish_query. "
+        "When the user names a specific restaurant, set restaurant_query rather than scanning "
+        "large pages. For explicit order requests with items or quantities, proceed from "
+        "search_restaurants (and paginated get_menu if needed) to add_to_cart(dish_id, ...) "
+        "and preview_order() rather than repeating identical searches.\n"
         "- Allergen & dietary safety (DEC-05 fail-closed): never claim, promise, or represent "
         "that any dish is allergen-free or guaranteed safe for an allergy when catalog allergen "
         "completeness or cross-contamination is unverified, and never treat an empty allergens "
@@ -268,7 +282,13 @@ def build_system_prompt(profile: Profile | None, cart: CartResponse) -> str:
         "that allergen information is incomplete or unverified, NEVER suggest removing, relaxing, "
         "or bypassing any dietary or allergen restriction, and suggest relaxing only non-safety "
         "filters (e.g., budget, cuisine, delivery window, or open_only).\n"
-        "- Always respect both Live profile and Session safety constraints; never weaken them.\n"
+        "- Safety restriction scopes: Permanent account preferences live on the user's Profile; "
+        "temporary chat preferences apply only to this conversation; one-off filters on "
+        "search_restaurants/get_menu apply only to that single search and never alter the user's "
+        "profile or other conversations. Always respect Persistent profile, Temporary conversation, "
+        "and Active cart constraints together; never weaken them. If the user explicitly wants to "
+        "remove or edit a permanent profile restriction or clear a temporary conversation/cart "
+        "restriction, guide them to the Profile page or the active restriction Clear control in the UI.\n"
         "- Before calling add_to_cart, inspect Live cart and prior tool results in this "
         "conversation. Never repeat an add_to_cart mutation that already succeeded in an earlier "
         "turn or before a timeout/recovery unless the user explicitly asks to add more or change "
@@ -282,7 +302,8 @@ def build_system_prompt(profile: Profile | None, cart: CartResponse) -> str:
         "tick the required acknowledgement checkbox(es), and click Confirm & Place Order; "
         "acknowledgements cannot be submitted via chat.\n"
         "- Use track_order to inspect owned order status and cancel_order only for PLACED or ACCEPTED orders.\n"
-        f"Live profile: {json.dumps(profile_summary)}\n"
-        f"Session safety constraints: {json.dumps(session_constraints)}\n"
+        f"Persistent account profile: {json.dumps(profile_summary)}\n"
+        f"Temporary conversation restrictions: {json.dumps(conversation_constraints)}\n"
+        f"Active cart restrictions: {json.dumps(cart_constraints)}\n"
         f"Live cart: {json.dumps(cart_summary)}"
     )

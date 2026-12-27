@@ -9,6 +9,7 @@ const refreshCartMock = vi.fn();
 const setItemQuantityMock = vi.fn();
 const removeItemMock = vi.fn();
 const clearCartMock = vi.fn();
+const clearCartRestrictionsMock = vi.fn();
 const dismissMutationErrorMock = vi.fn();
 const openPreviewMock = vi.fn();
 
@@ -30,6 +31,7 @@ vi.mock("@/contexts/CartContext", () => ({
     setItemQuantity: setItemQuantityMock,
     removeItem: removeItemMock,
     clearCart: clearCartMock,
+    clearCartRestrictions: clearCartRestrictionsMock,
     dismissMutationError: dismissMutationErrorMock,
   }),
 }));
@@ -176,5 +178,23 @@ describe("LiveCartPanel & CartDrawer", () => {
     const reviewBtn = screen.getByRole("button", { name: "Review & Confirm Order" });
     expect(reviewBtn.closest("[aria-live]")).toBeNull();
     expect(screen.getByText("Total").closest("[aria-live='polite']")).not.toBeNull();
+  });
+
+  it("displays temporary cart restrictions distinctly and allows clearing them", () => {
+    cartState = {
+      ...cartState,
+      status: "confirmed",
+      cart: {
+        ...POPULATED_CART,
+        active_diet: "veg",
+        active_allergens: ["peanut"],
+      },
+    };
+    render(<LiveCartPanel />);
+    expect(screen.getByTestId("cart-temp-restrictions")).toBeInTheDocument();
+    expect(screen.getByText(/Diet: veg/)).toBeInTheDocument();
+    expect(screen.getByText(/Allergens: peanut/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear temporary cart restrictions" }));
+    expect(clearCartRestrictionsMock).toHaveBeenCalledTimes(1);
   });
 });

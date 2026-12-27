@@ -225,7 +225,8 @@ def test_groq_mid_stream_disconnect_emits_interrupted_and_never_falls_back():
 def test_groq_multi_tool_sequence_tracking_cancel_and_place_order_boundary(monkeypatch):
     import app.ai.tool_registry as tr_mod
 
-    monkeypatch.setattr(tr_mod, "record_session_safety_constraints", lambda db, uid, **kw: (None, []))
+    monkeypatch.setattr(tr_mod, "get_effective_safety_constraints", lambda db, uid, **kw: (None, []))
+    monkeypatch.setattr(tr_mod, "get_conversation_safety_constraints", lambda db, uid, cid: (None, []))
     monkeypatch.setattr(tr_mod, "get_profile_for_user", lambda db, uid: None)
     monkeypatch.setattr(
         tr_mod,

@@ -288,8 +288,8 @@ def test_mcp_search_restaurants_normalization_parity_with_genie(monkeypatch):
     )
     monkeypatch.setattr(
         mcp_srv_mod,
-        "record_session_safety_constraints",
-        lambda db, u, **kwargs: (kwargs.get("diet"), list(kwargs.get("allergens") or [])),
+        "get_effective_safety_constraints",
+        lambda db, u, **kwargs: (None, []),
     )
     monkeypatch.setattr(mcp_srv_mod, "get_profile_for_user", lambda db, u: None)
 
@@ -349,8 +349,8 @@ def test_mcp_search_restaurants_normalizes_dish_query_edges(monkeypatch):
     )
     monkeypatch.setattr(
         mcp_server_mod,
-        "record_session_safety_constraints",
-        lambda db, user_id, **kwargs: (kwargs.get("diet"), list(kwargs.get("allergens") or [])),
+        "get_effective_safety_constraints",
+        lambda db, user_id, **kwargs: (None, []),
     )
     monkeypatch.setattr(mcp_server_mod, "get_profile_for_user", lambda db, user_id: None)
 

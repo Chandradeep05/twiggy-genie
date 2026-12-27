@@ -241,7 +241,7 @@ def test_normalize_dish_query_and_search_tool_ignores_generic_meal_words(monkeyp
 
         return _Resp()
 
-    monkeypatch.setattr(tr_mod, "record_session_safety_constraints", _fake_record)
+    monkeypatch.setattr(tr_mod, "get_effective_safety_constraints", _fake_record)
     monkeypatch.setattr(tr_mod, "get_profile_for_user", _fake_profile)
     monkeypatch.setattr(tr_mod, "catalog_search_restaurants", _fake_search)
 
@@ -484,7 +484,7 @@ def test_normalize_search_filters_adjectives_desserts_and_schema_descriptions(mo
 
         return _Resp()
 
-    monkeypatch.setattr(tr_mod, "record_session_safety_constraints", _fake_record)
+    monkeypatch.setattr(tr_mod, "get_effective_safety_constraints", _fake_record)
     monkeypatch.setattr(tr_mod, "get_profile_for_user", lambda db, uid: None)
     monkeypatch.setattr(tr_mod, "catalog_search_restaurants", _fake_search)
 

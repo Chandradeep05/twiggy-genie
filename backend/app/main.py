@@ -16,6 +16,7 @@ from app.api.routes_chat import router as chat_router
 from app.api.routes_eval import router as eval_router
 from app.api.routes_orders import router as orders_router
 from app.api.routes_profile import router as profile_router
+from app.api.routes_restrictions import router as restrictions_router
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory
 from app.logging import RequestIDMiddleware, configure_logging
@@ -62,6 +63,7 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(profile_router)
+    app.include_router(restrictions_router)
     app.include_router(eval_router)
     app.include_router(catalog_router)
     app.include_router(cart_router)

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import AuthenticatedUser, get_current_user
@@ -20,7 +22,13 @@ from app.schemas.cart import (
     CartMutationRequest,
     CartResponse,
 )
-from app.services.cart_service import CartServiceError, clear_cart, mutate_cart, view_cart
+from app.services.cart_service import (
+    CartServiceError,
+    clear_cart,
+    clear_cart_safety_constraints,
+    mutate_cart,
+    view_cart,
+)
 
 logger = logging.getLogger("twiggy.cart")
 
@@ -113,6 +121,29 @@ def delete_cart(
     """Clear all items and restaurant association from the authenticated user's cart."""
     try:
         return clear_cart(db, user.user_id, payload)
+    except CartServiceError as exc:
+        raise _map_cart_error(exc) from exc
+    except Exception as exc:
+        raise _internal_cart_error(exc) from exc
+
+
+@router.delete("/cart/restrictions", response_model=CartResponse, responses=_ERROR_RESPONSES)
+def delete_cart_restrictions(
+    clear_diet: bool = Query(default=True),
+    clear_allergens: bool = Query(default=True),
+    allergen: Optional[list[str]] = Query(default=None),
+    user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartResponse:
+    """Explicitly retract temporary cart-scoped diet and/or allergen restrictions."""
+    try:
+        return clear_cart_safety_constraints(
+            db,
+            user.user_id,
+            clear_diet=clear_diet,
+            clear_allergens=clear_allergens,
+            remove_allergens=allergen,
+        )
     except CartServiceError as exc:
         raise _map_cart_error(exc) from exc
     except Exception as exc:

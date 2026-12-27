@@ -107,6 +107,7 @@ class MenuResponse(BaseModel):
     eta_basis: ETABasis
     eta_assumptions: str
     dishes: list[DishDiscoveryItem]
+    pagination: Optional[PaginationMeta] = None
     applied_diet: str
     applied_allergens: list[str]
     unsupported_allergens: list[str]

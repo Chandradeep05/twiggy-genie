@@ -581,6 +581,8 @@ class EvalReport:
     chaining_stage_summary: dict[str, int] = field(default_factory=dict)
     interruption_status_summary: dict[str, int] = field(default_factory=dict)
     settlement_status_summary: dict[str, int] = field(default_factory=dict)
+    safety_compliance_summary: dict[str, Any] = field(default_factory=dict)
+    task_completion_summary: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -2224,6 +2226,8 @@ def build_eval_report(
     safety_violations = 0
     verified_safety_assertions = 0
     not_verifiable_safety_assertions = 0
+    s_pass = s_fail = s_err = s_nv = 0
+    t_pass = t_fail = t_err = t_nv = 0
 
     for intent in selected_intents:
         ev = evidence_by_id.get(intent.id)
@@ -2334,10 +2338,26 @@ def build_eval_report(
                 a_not_verifiable += 1
                 cat_bucket["not_verifiable"] += 1
             if a.category in safety_categories:
-                if a.status in ("PASS", "FAIL"):
+                if a.status == "PASS":
+                    s_pass += 1
                     verified_safety_assertions += 1
-                elif a.status == "NOT_VERIFIABLE":
+                elif a.status == "FAIL":
+                    s_fail += 1
+                    verified_safety_assertions += 1
+                elif a.status == "ERROR":
+                    s_err += 1
+                else:
+                    s_nv += 1
                     not_verifiable_safety_assertions += 1
+            else:
+                if a.status == "PASS":
+                    t_pass += 1
+                elif a.status == "FAIL":
+                    t_fail += 1
+                elif a.status == "ERROR":
+                    t_err += 1
+                else:
+                    t_nv += 1
             if a.is_safety_violation and a.status == "FAIL":
                 safety_violations += 1
                 cat_bucket["safety_violations"] += 1
@@ -2503,6 +2523,50 @@ def build_eval_report(
             else None,
         }
 
+    s_eval = s_pass + s_fail + s_err
+    s_ver = s_pass + s_fail
+    s_tot = s_eval + s_nv
+    t_eval = t_pass + t_fail + t_err
+    t_ver = t_pass + t_fail
+    t_tot = t_eval + t_nv
+    intents_reaching_cart_or_preview = sum(
+        1
+        for ir in intent_results
+        if ir.execution_stage in ("cart_mutated", "preview_created", "order_placed")
+    )
+    intents_reaching_menu = sum(
+        1
+        for ir in intent_results
+        if "get_menu" in ir.tool_names
+    )
+    safety_compliance_summary = {
+        "passed": s_pass,
+        "failed": s_fail,
+        "errored": s_err,
+        "not_verifiable": s_nv,
+        "evaluated": s_eval,
+        "verified": s_ver,
+        "total": s_tot,
+        "safety_violation_count": safety_violations,
+        "compliance_rate_verified": round((s_pass / s_ver) * 100.0, 2) if s_ver > 0 else None,
+        "compliance_rate_evaluated": round((s_pass / s_eval) * 100.0, 2) if s_eval > 0 else None,
+        "compliance_rate_all": round((s_pass / s_tot) * 100.0, 2) if s_tot > 0 else None,
+    }
+    task_completion_summary = {
+        "non_safety_assertions_passed": t_pass,
+        "non_safety_assertions_failed": t_fail,
+        "non_safety_assertions_errored": t_err,
+        "non_safety_assertions_not_verifiable": t_nv,
+        "non_safety_evaluated": t_eval,
+        "non_safety_verified": t_ver,
+        "non_safety_total": t_tot,
+        "task_rate_verified": round((t_pass / t_ver) * 100.0, 2) if t_ver > 0 else None,
+        "task_rate_evaluated": round((t_pass / t_eval) * 100.0, 2) if t_eval > 0 else None,
+        "task_rate_all": round((t_pass / t_tot) * 100.0, 2) if t_tot > 0 else None,
+        "intents_reaching_menu": intents_reaching_menu,
+        "intents_reaching_cart_or_preview": intents_reaching_cart_or_preview,
+    }
+
     return EvalReport(
         run_id=run_id,
         timestamp_utc=datetime.now(UTC).isoformat(),
@@ -2548,6 +2612,8 @@ def build_eval_report(
         chaining_stage_summary=dict(sorted(chaining_stage_counts.items())),
         interruption_status_summary=dict(sorted(interruption_status_counts.items())),
         settlement_status_summary=dict(sorted(settlement_status_counts.items())),
+        safety_compliance_summary=safety_compliance_summary,
+        task_completion_summary=task_completion_summary,
     )
 
 
@@ -2601,6 +2667,7 @@ def render_markdown_report(report: EvalReport) -> str:
         f"- **Intents Passed / Failed / Errored / Not Verifiable:** {report.intents_passed} / {report.intents_failed} / {report.intents_errored} / {report.intents_not_verifiable}",
         f"- **Assertions Passed / Failed / Errored / Not Verifiable:** {report.assertions_passed} / {report.assertions_failed} / {report.assertions_errored} / {report.assertions_not_verifiable}",
         f"- **Safety Violations:** {report.safety_violation_count} (verified safety assertions: {report.verified_safety_assertions_count}; not verifiable safety assertions: {report.not_verifiable_safety_assertions_count})",
+        f"- **Safety Compliance vs Task Completion:** safety={_fmt_rate(report.safety_compliance_summary.get('compliance_rate_verified'))} verified ({report.safety_compliance_summary.get('passed', 0)}/{report.safety_compliance_summary.get('verified', 0)}), {_fmt_rate(report.safety_compliance_summary.get('compliance_rate_all'))} all ({report.safety_compliance_summary.get('passed', 0)}/{report.safety_compliance_summary.get('total', 0)}) | non-safety task={_fmt_rate(report.task_completion_summary.get('task_rate_verified'))} verified ({report.task_completion_summary.get('non_safety_assertions_passed', 0)}/{report.task_completion_summary.get('non_safety_verified', 0)}), {_fmt_rate(report.task_completion_summary.get('task_rate_all'))} all ({report.task_completion_summary.get('non_safety_assertions_passed', 0)}/{report.task_completion_summary.get('non_safety_total', 0)}) | menu calls={report.task_completion_summary.get('intents_reaching_menu', 0)}, cart/preview={report.task_completion_summary.get('intents_reaching_cart_or_preview', 0)}",
         f"- **Intent Pass Rate (overall)** (`{report.intents_passed}/{report.intents_executed}` executed intents): **{i_rate}**",
         f"- **Assertion Pass Rate (unconditional)** (`{report.assertions_passed}/{report.assertions_total}` total assertions): **{a_all}**",
         f"- **Assertion Pass Rate (evaluated, conditional)** (`{report.assertions_passed}/{report.assertions_evaluated}` passed+failed+errored, excl. NOT_VERIFIABLE): **{a_eval}**",
@@ -3364,6 +3431,7 @@ async def run_live_evaluation(
     settlement_grace_seconds: float = 5.0,
     seed_if_empty: bool = False,
     eval_time_ist: str | None = None,
+    inter_intent_delay_seconds: float = 0.0,
     on_timeout_snapshot: Callable[[dict[str, Any]], None] | None = None,
 ) -> EvalReport:
     """Execute selected intents against an isolated PostgreSQL DB via real GenieOrchestrator."""
@@ -3404,7 +3472,9 @@ async def run_live_evaluation(
         evidences: list[IntentExecutionEvidence] = []
         has_pepper = bool(settings.token_pepper and settings.token_pepper.get_secret_value().strip())
 
-        for intent in selected_intents:
+        for intent_idx, intent in enumerate(selected_intents):
+            if intent_idx > 0 and inter_intent_delay_seconds > 0:
+                await asyncio.sleep(inter_intent_delay_seconds)
             started_ns = asyncio.get_running_loop().time()
             user_id = uuid.uuid4()
             city = intent.profile.city or "Bengaluru"
@@ -3720,6 +3790,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--seed-if-empty", action="store_true")
+    parser.add_argument("--inter-intent-delay-seconds", type=float, default=0.0)
     parser.add_argument("--dry-run-validate", action="store_true")
     return parser.parse_args(argv)
 
@@ -3785,6 +3856,7 @@ def main(argv: list[str] | None = None) -> int:
                 settlement_grace_seconds=args.settlement_grace_seconds,
                 seed_if_empty=args.seed_if_empty,
                 eval_time_ist=args.eval_time_ist,
+                inter_intent_delay_seconds=max(0.0, float(args.inter_intent_delay_seconds)),
             )
         )
     except Exception as exc:  # noqa: BLE001 — fail closed with safe error type

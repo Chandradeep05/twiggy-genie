@@ -11,6 +11,7 @@ import logging
 from contextvars import ContextVar
 from typing import Any, Callable, Optional
 
+import anyio
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -148,9 +149,15 @@ class MCPAuthASGIMiddleware:
             )
             return
 
-        db = session_factory()
+        def _authenticate_sync() -> AuthenticatedUser:
+            db = session_factory()
+            try:
+                return authenticate_mcp_header(authorization, settings, db)
+            finally:
+                db.close()
+
         try:
-            auth_user = authenticate_mcp_header(authorization, settings, db)
+            auth_user = await anyio.to_thread.run_sync(_authenticate_sync)
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             code = str(detail.get("code", "UNAUTHENTICATED"))
@@ -166,8 +173,6 @@ class MCPAuthASGIMiddleware:
                 "Authentication check failed unexpectedly.",
             )
             return
-        finally:
-            db.close()
 
         token = current_mcp_user.set(auth_user)
         try:

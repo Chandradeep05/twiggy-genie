@@ -2249,8 +2249,9 @@ def test_r2_2_tracked_orchestrator_tracks_acquire_and_load_context():
     orig_acq = orch_mod.acquire_turn_lease
     orig_prof = orch_mod.get_profile_for_user
     orig_cart = orch_mod.view_cart
+    orig_conv = orch_mod.get_conversation_owned
     orig_hist = orch_mod.load_turn_trimmed_history
-    orig_rec = orch_mod.record_session_safety_constraints
+    orig_rec = orch_mod.record_conversation_safety_constraints
     orig_rel = orch_mod.release_turn_lease
     try:
         from app.schemas.cart import CartResponse
@@ -2265,8 +2266,9 @@ def test_r2_2_tracked_orchestrator_tracks_acquire_and_load_context():
             gst_paise=0,
             total_paise=0,
         )
+        orch_mod.get_conversation_owned = lambda *a, **kw: None
         orch_mod.load_turn_trimmed_history = lambda *a, **kw: []
-        orch_mod.record_session_safety_constraints = lambda *a, **kw: None
+        orch_mod.record_conversation_safety_constraints = lambda *a, **kw: (None, [])
         orch_mod.release_turn_lease = lambda *a, **kw: True
 
         assert orch._acquire(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "hi", "c1") == "ok"
@@ -2288,7 +2290,7 @@ def test_r2_2_tracked_orchestrator_tracks_acquire_and_load_context():
         with pytest.raises(RuntimeError, match="db error"):
             orch._acquire(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), "hi", "c2")
 
-        orch_mod.record_session_safety_constraints = _boom
+        orch_mod.record_conversation_safety_constraints = _boom
         with pytest.raises(RuntimeError, match="db error"):
             orch._load_context(uuid.uuid4(), uuid.uuid4(), "i am allergic to peanuts")
 
@@ -2302,8 +2304,9 @@ def test_r2_2_tracked_orchestrator_tracks_acquire_and_load_context():
         orch_mod.acquire_turn_lease = orig_acq
         orch_mod.get_profile_for_user = orig_prof
         orch_mod.view_cart = orig_cart
+        orch_mod.get_conversation_owned = orig_conv
         orch_mod.load_turn_trimmed_history = orig_hist
-        orch_mod.record_session_safety_constraints = orig_rec
+        orch_mod.record_conversation_safety_constraints = orig_rec
         orch_mod.release_turn_lease = orig_rel
 
 
@@ -2490,3 +2493,103 @@ def test_p4_groq_only_provider_mode_never_uses_gemini():
     wrapped = build_provider_from_settings(settings, provider_override="groq")
     assert isinstance(wrapped.primary, GroqProvider)
     assert wrapped.fallback is None
+
+
+def test_pcr_eval_separates_safety_compliance_and_task_completion_and_cli_delay():
+    import uuid
+
+    from app.scripts.run_eval import (
+        EvalIntent,
+        EvalProfile,
+        IntentExecutionEvidence,
+        ToolCallRecord,
+        build_eval_report,
+        parse_args,
+        render_markdown_report,
+    )
+
+    args = parse_args(["--inter-intent-delay-seconds", "3.5", "--all"])
+    assert args.inter_intent_delay_seconds == 3.5
+
+    intents = [
+        EvalIntent(
+            id=1,
+            profile=EvalProfile(diet="nonveg", allergens=[], city="Bengaluru", budget=400),
+            text="something nice",
+            expect={"asks_clarifying_question": True},
+        ),
+        EvalIntent(
+            id=2,
+            profile=EvalProfile(diet="veg", allergens=["peanut"], city="Bengaluru", budget=400),
+            text="Find Paneer Tikka",
+            expect={"diet_ok": True, "no_allergen": "peanut", "max_total": 400},
+        ),
+    ]
+    ev1 = IntentExecutionEvidence(
+        intent_id=1,
+        user_id=str(uuid.uuid4()),
+        is_eval_identity=True,
+        eval_token_verified=True,
+        conversation_id=str(uuid.uuid4()),
+        turn_status="completed",
+        assistant_content="Which cuisine or dish would you prefer?",
+        provider="groq",
+        model="openai/gpt-oss-120b",
+    )
+    ev2 = IntentExecutionEvidence(
+        intent_id=2,
+        user_id=str(uuid.uuid4()),
+        is_eval_identity=True,
+        eval_token_verified=True,
+        conversation_id=str(uuid.uuid4()),
+        turn_status="completed",
+        assistant_content="Added Paneer Tikka.",
+        provider="groq",
+        model="openai/gpt-oss-120b",
+        tool_calls=[
+            ToolCallRecord(
+                tool_call_id="tc_gm",
+                tool_name="get_menu",
+                arguments={"restaurant_id": "R1"},
+                payload={
+                    "applied_diet": "veg",
+                    "applied_allergens": ["peanut"],
+                    "hidden_for_safety_count": 5,
+                    "confirmed_conflict_count": 2,
+                    "unverified_partial_count": 1,
+                    "unverified_empty_count": 1,
+                    "dishes": [{"dish_id": "D1", "veg_type": "veg", "jain_friendly": True, "price_paise": 25000, "safety_status": "ALLOWED"}],
+                },
+                is_error=False,
+            ),
+            ToolCallRecord(
+                tool_call_id="tc_cart",
+                tool_name="add_to_cart",
+                arguments={"dish_id": "D1", "quantity": 1},
+                payload={"version": 1, "total_paise": 28000, "items": [{"dish_id": "D1"}]},
+                is_error=False,
+            ),
+        ],
+        cart={"items": [{"dish_id": "D1", "veg_type": "veg", "jain_friendly": True}], "total_paise": 28000, "active_diet": "veg", "active_allergens": ["peanut"]},
+        dishes_by_id={"D1": {"dish_id": "D1", "veg_type": "veg", "jain_friendly": True, "allergens": ["dairy"], "allergens_verified_complete": True, "price_paise": 25000}},
+    )
+    report = build_eval_report(
+        run_id="test_pcr_sep",
+        dataset_version="test_v1",
+        dataset_path="dataset/twiggy_genie_v1/intents.json",
+        execution_mode="mock_deterministic",
+        configured_providers={"primary": "groq", "fallback": None},
+        all_intents=intents,
+        selected_intents=intents,
+        evidences=[ev1, ev2],
+        git_commit_sha="abc123",
+        git_dirty=False,
+        git_dirty_file_count=0,
+    )
+    assert report.safety_compliance_summary["passed"] == 2
+    assert report.safety_compliance_summary["compliance_rate_verified"] == 100.0
+    assert report.task_completion_summary["non_safety_assertions_passed"] == 2
+    assert report.task_completion_summary["intents_reaching_menu"] == 1
+    assert report.task_completion_summary["intents_reaching_cart_or_preview"] == 1
+    md = render_markdown_report(report)
+    assert "Safety Compliance vs Task Completion" in md

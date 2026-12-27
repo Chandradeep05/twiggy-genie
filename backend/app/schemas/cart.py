@@ -26,6 +26,8 @@ CartMutationMode = Literal["add", "set"]
 
 CartErrorCode = Literal[
     "CART_NOT_FOUND",
+    "CONVERSATION_NOT_FOUND",
+    "PROFILE_NOT_FOUND",
     "DISH_NOT_FOUND",
     "DIFFERENT_RESTAURANT",
     "CART_VERSION_CONFLICT",

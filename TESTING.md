@@ -8,14 +8,13 @@ All tests below were executed locally against the exact verified repository stat
 
 | Check | Scope | Result | Duration | Exit Code |
 |---|---|---|---|---:|
-| **Backend Focused Regression** | `test_phase6_3_orchestration.py`, `test_phase5_mcp_protocol.py`, `test_wp_d2_eval_runner.py`, `test_final_groq_reliability.py`, `test_phase6_2_providers.py` | **`103 passed, 0 failed, 0 skipped`** | `22.33s` | `0` |
-| **Backend Non-Destructive Full Suite** | Full `backend/tests/` (`TEST_DATABASE_URL=""`) | **`431 passed, 0 failed, 101 skipped`** *(all `101` skips require `TEST_DATABASE_URL`)* | `64.64s` | `0` |
-| **Backend Full PG17 Integration (`9` Modules)** | `test_final_p1_rls.py`, `test_p0_remediation.py`, `test_phase3_pg_integration.py`, `test_phase4_pg_integration.py`, `test_phase5_mcp_pg_integration.py`, `test_phase6_1_pg_integration.py`, `test_phase6_3_pg_integration.py`, `test_phase6_5_5_wp1_hardening.py`, `test_wp_d2_r2_pg_timeout.py` against disposable loopback PG17 (`0001`–`0007`, `15/15` public tables with RLS) | **`243 passed, 0 failed, 0 skipped`** | `216.09s` | `0` |
-| **Ruff (Isolated Core Rules)** | `E4,E7,E9,F,B --ignore B008` on `conversation_service.py`, `tool_registry.py`, `server.py`, `run_eval.py`, and the 4 updated/new test files | **`All checks passed!`** | `<2s` | `0` |
+| **Backend Non-Destructive Full Suite** | Full `backend/tests/` (`TEST_DATABASE_URL=""`) | **`436 passed, 0 failed, 108 skipped`** *(all `108` skips require `TEST_DATABASE_URL`)* | `56.88s` | `0` |
+| **Backend Full PG17 Integration (`11` Modules)** | Existing `9` PG17 modules **plus** `test_post_claude_phase1_safety_lifecycle.py` & `test_post_claude_phase2_3_4_journeys_and_runtime.py` against disposable loopback PG17 (`0001`–`0007`, `15/15` public tables with RLS) | **`254 passed, 0 failed, 0 skipped`** *(plus `9/9` `test_wp_d2_r2_pg_timeout.py` re-verified after final `run_eval.py` tweak)* | `388.60s` | `0` |
+| **Ruff (Isolated Core Rules)** | `E4,E7,E9,F,B --ignore B008` on all modified/added backend modules & tests | **`All checks passed!`** | `<2s` | `0` |
 | **Frontend TypeScript** | `tsc --noEmit` | **`0` errors** | `<15s` | `0` |
 | **Frontend ESLint** | `eslint .` | **`0` errors** | `<30s` | `0` |
-| **Frontend Vitest** | All frontend unit/component specs (`fileParallelism: false, maxWorkers: 1`) | **`16/16` files, `90/90` tests passed** | `157.35s` | `0` |
-| **Frontend Production Build** | `next build` (Next.js `15.5.31`) | **`8/8` routes built & traced** | `~35s` | `0` |
+| **Frontend Vitest** | All frontend unit/component specs (`fileParallelism: false, maxWorkers: 1`) | **`16/16` files, `91/91` tests passed** | `163.79s` | `0` |
+| **Frontend Production Build** | `next build` (Next.js `15.5.31`) | **`8/8` routes built & traced** | `~105s` | `0` |
 | **Evaluation Runner Dry-Run (`--all`)** | `run_eval.py --dry-run-validate --all` | **`40` discovered / `40` selected, `0` uncovered categories** | `<5s` | `0` |
 | **Groq-Only 40-Intent Live Evaluation** | `run_eval.py --provider groq --all --eval-time-ist 2026-12-27T13:00:00+05:30 --seed-if-empty` | `40` executed (`7` PASS, `0` FAIL, `12` ERROR, `21` NOT_VERIFIABLE, **`0` safety violations**) | `13m28s` | `1` |
 | **Diff Hygiene** | `git diff --check` | **`0` whitespace/conflict issues** | `<2s` | `0` |
@@ -81,7 +80,9 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://twiggy_test:twiggy_test_local@127
     tests/test_phase6_1_pg_integration.py `
     tests/test_phase6_3_pg_integration.py `
     tests/test_phase6_5_5_wp1_hardening.py `
-    tests/test_wp_d2_r2_pg_timeout.py -q
+    tests/test_wp_d2_r2_pg_timeout.py `
+    tests/test_post_claude_phase1_safety_lifecycle.py `
+    tests/test_post_claude_phase2_3_4_journeys_and_runtime.py -q
 
 docker compose -f ..\backend\docker-compose.test.yml down -v
 ```

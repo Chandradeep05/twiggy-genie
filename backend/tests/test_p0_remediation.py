@@ -25,6 +25,7 @@ from app.schemas.order import OrderPlaceRequest, OrderPreviewAcknowledgeRequest
 from app.services.cart_service import (
     CartServiceError,
     mutate_cart,
+    record_conversation_safety_constraints,
     record_session_safety_constraints,
     view_cart,
 )
@@ -283,7 +284,7 @@ def test_p01_and_p02_lifecycle_persistence_and_bypass_prevention(p0_pg_factory):
         db.add(conv)
         db.commit()
         try:
-            # 1. Declare peanut allergy only via search_restaurants tool (empty profile)
+            # 1a. Pure search_restaurants query filter does NOT pollute persistent cart/conversation.
             search_res = execute_genie_tool(
                 db,
                 user_id=u.id,
@@ -298,6 +299,13 @@ def test_p01_and_p02_lifecycle_persistence_and_bypass_prevention(p0_pg_factory):
             assert search_res.payload["confirmed_conflict_count"] >= 1
             assert search_res.payload["unverified_partial_count"] >= 1
             assert search_res.payload["unverified_empty_count"] >= 1
+            db.refresh(conv)
+            assert conv.constraint_diet is None and conv.constraint_allergens == []
+
+            # 1b. Explicitly declaring restrictions in chat/conversation scopes them to this conversation.
+            record_conversation_safety_constraints(
+                db, u.id, conv.id, diet="veg", allergens=["peanut"]
+            )
 
             # 2. Attempt to add peanut dish afterwards with NO allergens arg -> MUST be rejected!
             add_peanut = execute_genie_tool(

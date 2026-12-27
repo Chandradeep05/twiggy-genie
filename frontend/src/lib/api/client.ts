@@ -250,6 +250,30 @@ export class ApiClient {
     });
   }
 
+  clearCartRestrictions(signal?: AbortSignal): Promise<CartResponse> {
+    return this.request<CartResponse>("/api/cart/restrictions", {
+      method: "DELETE",
+      signal,
+      nonIdempotent: true,
+      validate: isCartResponse,
+    });
+  }
+
+  clearConversationRestrictions(
+    conversationId: string,
+    signal?: AbortSignal
+  ): Promise<ConversationResponse> {
+    return this.request<ConversationResponse>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/restrictions`,
+      {
+        method: "DELETE",
+        signal,
+        nonIdempotent: true,
+        validate: isConversationResponse,
+      }
+    );
+  }
+
   previewOrder(signal?: AbortSignal): Promise<OrderPreviewResponse> {
     return this.request<OrderPreviewResponse>("/api/orders/preview", {
       method: "POST",

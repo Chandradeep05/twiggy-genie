@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -67,6 +68,7 @@ def list_restaurants(
     city: Optional[str] = Query(default=None, max_length=100),
     cuisine: Optional[str] = Query(default=None, max_length=100),
     dish_query: Optional[str] = Query(default=None, max_length=100),
+    restaurant_query: Optional[str] = Query(default=None, max_length=100),
     min_price_paise: Optional[int] = Query(default=None, ge=0),
     max_price_paise: Optional[int] = Query(default=None, gt=0),
     diet: Optional[DietQuery] = Query(default=None),
@@ -77,6 +79,7 @@ def list_restaurants(
     spice_level_max: Optional[int] = Query(default=None, ge=0, le=5),
     price_band: Optional[int] = Query(default=None, ge=1, le=4),
     open_only: bool = Query(default=True),
+    conversation_id: Optional[uuid.UUID] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
     user: AuthenticatedUser = Depends(get_current_user),
@@ -90,7 +93,9 @@ def list_restaurants(
         spice_level_max=spice_level_max,
     )
     profile = get_profile_for_user(db, user.user_id)
-    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
+    eff_diet, eff_allergens = get_effective_safety_constraints(
+        db, user.user_id, profile=profile, conversation_id=conversation_id
+    )
     try:
         return search_restaurants(
             db,
@@ -98,6 +103,7 @@ def list_restaurants(
                 city=city,
                 cuisine=cuisine,
                 dish_query=dish_query,
+                restaurant_query=restaurant_query,
                 min_price_paise=min_price_paise,
                 max_price_paise=max_price_paise,
                 diet=diet,
@@ -138,6 +144,7 @@ def list_dishes(
     spice_level_max: Optional[int] = Query(default=None, ge=0, le=5),
     available_only: bool = Query(default=True),
     open_only: bool = Query(default=True),
+    conversation_id: Optional[uuid.UUID] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     user: AuthenticatedUser = Depends(get_current_user),
@@ -151,7 +158,9 @@ def list_dishes(
         spice_level_max=spice_level_max,
     )
     profile = get_profile_for_user(db, user.user_id)
-    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
+    eff_diet, eff_allergens = get_effective_safety_constraints(
+        db, user.user_id, profile=profile, conversation_id=conversation_id
+    )
     try:
         return search_dishes(
             db,
@@ -187,13 +196,20 @@ def read_restaurant_menu(
     restaurant_id: str,
     diet: Optional[DietQuery] = Query(default=None),
     allergens: Optional[list[str]] = Query(default=None),
+    dish_query: Optional[str] = Query(default=None, max_length=100),
+    veg_type: Optional[Literal["veg", "egg", "nonveg"]] = Query(default=None),
     available_only: bool = Query(default=True),
+    conversation_id: Optional[uuid.UUID] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: Optional[int] = Query(default=None, ge=1, le=100),
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MenuResponse:
     """Retrieve a restaurant's menu filtered deterministically by safety rules."""
     profile = get_profile_for_user(db, user.user_id)
-    eff_diet, eff_allergens = get_effective_safety_constraints(db, user.user_id, profile=profile)
+    eff_diet, eff_allergens = get_effective_safety_constraints(
+        db, user.user_id, profile=profile, conversation_id=conversation_id
+    )
     try:
         return get_restaurant_menu(
             db,
@@ -205,6 +221,10 @@ def read_restaurant_menu(
             user_lat=profile.lat if profile else None,
             user_lng=profile.lng if profile else None,
             available_only=available_only,
+            dish_query=dish_query,
+            veg_type=veg_type,
+            page=page,
+            page_size=page_size,
         )
     except CatalogNotFoundError as exc:
         raise HTTPException(

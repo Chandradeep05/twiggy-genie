@@ -26,7 +26,7 @@ Configured in [`backend/app/config.py`](./backend/app/config.py) and orchestrate
 | Role | Provider | Configured Model ID | SDK & Key Controls | Source |
 |---|---|---|---|---|
 | **Primary** | Google Gemini | `gemini-helium` *(via `GEMINI_MODEL`)* | `google-genai` `3.12.0`, explicit `api_version="v1beta"`, `HttpRetryOptions(attempts=1)`, camelCase `functionDeclarations` serialization, thought-signature roundtrip/sentinel, `asyncio.timeout(20)` | `backend/app/ai/gemini_provider.py` |
-| **Fallback** | Groq | `openai/gpt-oss-120b` *(via `GROQ_MODEL`)* | `groq` `1.7.0` (`AsyncGroq`), incremental tool-call delta assembly by `index`, duplicate `provider_id` / malformed JSON rejection, `asyncio.timeout(20)` | `backend/app/ai/groq_provider.py` |
+| **Fallback** | Groq | `openai/gpt-oss-120b` *(via `GROQ_MODEL`)* | `groq` `1.7.0` (`AsyncGroq(max_retries=0)`), incremental tool-call delta assembly by `index`, duplicate `provider_id` / malformed JSON rejection, `asyncio.timeout(20)` | `backend/app/ai/groq_provider.py` |
 | **Isolated Eval Override** | Groq-only (`--provider groq`) | `openai/gpt-oss-120b` | Sets `fallback=None` inside `build_provider_from_settings()` so Gemini is never invoked during isolated Groq benchmarking | `backend/app/scripts/run_eval.py` |
 
 ### Failover & Mutation Safety Rules
@@ -39,7 +39,7 @@ Configured in [`backend/app/config.py`](./backend/app/config.py) and orchestrate
 ## 3. Prompt & Tool-Schema Responsibilities
 
 ### System Prompt (`build_system_prompt()` in `backend/app/services/conversation_service.py`)
-Dynamically grounds every model turn from live PostgreSQL state (profile, monotonic session safety constraints, live cart summary) and enforces:
+Dynamically grounds every model turn from live PostgreSQL state (profile, conversation, and cart safety constraints, plus live cart summary) and enforces:
 1. Backend as sole truth for prices, availability, safety, ETAs, and order status.
 2. **INR-to-paise conversion:** All unspecified user prices default to INR rupees and are converted by multiplying by `100` (`₹300 = 30000`, `₹350 = 35000`, `₹150 = 15000`) without asking the user to confirm currency units or double-multiplying explicit paise values.
 3. **Search filter discipline:** Canonical cuisine list (`South Indian`, `North Indian`, `Chinese`, `Biryani`, `Street Food`, `Healthy`, `Seafood`, `Desserts`), keeping `dish_query` strictly for specific dish names rather than meal-time nouns (`lunch`, `dinner`), adjectives (`light`, `spicy`), category nouns (`dessert` → `cuisine="Desserts"`), or restaurant names.
@@ -50,13 +50,14 @@ Dynamically grounds every model turn from live PostgreSQL state (profile, monoto
 ### Tool Schema & Normalization (`backend/app/ai/tool_registry.py`)
 - Strict Pydantic validation (`ConfigDict(extra="forbid")`, quantity bounds `0..50`, inverted price/spice checks, UUID checks).
 - Shared `normalize_search_filters()` used identically by Web Genie and MCP `search_restaurants()` so whole-word generic descriptors (`light`, `heavy`, `spicy`, `mild`, `healthy`, `fresh`, `quick`, `cheap`, `tasty`, `nice`, `good`, `something`) and meal words are stripped to `None`, dessert aliases (`dessert`, `desserts`, `sweet`, `sweets`) route cleanly to `cuisine="Desserts"` without overwriting an explicit cuisine, and multi-word dish queries (`spicy paneer`, `chicken biryani`, `prawn curry`, `fried rice`) remain intact.
-- Bounded tool payloads (`compact_tool_payload`, 12 KB / list caps) keep reasoning within context limits.
+- **Safety scope grounding:** Distinguishes persistent account `Profile` rules, temporary `Conversation` restrictions (this chat only), and active `Cart` restrictions—while keeping one-off search/menu filters strictly single-request.
+- **Paginated menus & compact payloads:** `get_menu` supports `page`, `page_size` (default `12`), `veg_type`, and `dish_query` so multi-page menus (25+ dishes) are reachable without silent 15-item truncation; `search_restaurants` supports `restaurant_query`, and `compact_tool_payload` (12 KB / list caps) trims redundant per-dish parent fields while preserving safety metadata.
 
 ### Multi-Turn History & Context Management
 - Every message is persisted per `turn_id` and `seq` under a 90s PostgreSQL fenced lease (`acquire_turn_lease`, `renew_turn_lease`, `release_turn_lease`).
 - `select_turn_boundary_rows()` trims to `DEFAULT_HISTORY_MAX_MESSAGES = 20` on whole `turn_id` boundaries so `tool_call` / `tool_result` pairs are never orphaned.
 - `rows_to_provider_messages()` filters out any unpaired `tool_call` rows left by an unexpectedly interrupted turn so subsequent multi-turn Groq/Gemini calls never fail tool-pairing validation.
-- Deterministic `extract_constraints_from_text()` (`safety_service.py`) extracts chat-stated dietary/allergen constraints using a clause-based negation/exception parser and persists them monotonically onto the conversation and user safety state before the model runs.
+- Deterministic `extract_constraints_from_text()` (`safety_service.py`) extracts chat-stated dietary/allergen constraints using a clause-based negation/exception parser and records them on the active `Conversation` (`conversations.constraint_*`) before the model runs (propagating onto `Cart` only when cart/order mutations occur, and explicitly retractable via UI/REST without altering `Profile`).
 
 ---
 

@@ -61,6 +61,8 @@ class ConversationResponse(BaseModel):
     id: uuid.UUID
     title: str | None
     active_turn_id: uuid.UUID | None
+    constraint_diet: str | None = None
+    constraint_allergens: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

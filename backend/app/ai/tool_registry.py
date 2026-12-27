@@ -9,6 +9,7 @@ Security boundary (DEC-11):
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import uuid
@@ -22,10 +23,13 @@ from app.ai.provider import ToolSchema
 from app.schemas.cart import CartMutationMode, CartMutationRequest
 from app.services.cart_service import (
     CartServiceError,
+    get_conversation_safety_constraints,
+    get_effective_safety_constraints,
     mutate_cart,
-    record_session_safety_constraints,
+    record_conversation_safety_constraints,
     view_cart,
 )
+from app.services.safety_service import merge_allergens, merge_strictest_diet
 from app.services.catalog_service import (
     CatalogNotFoundError,
     RestaurantSearchQuery,
@@ -149,38 +153,27 @@ class _SearchRestaurantsArgs(BaseModel):
     cuisine: str | None = Field(
         default=None,
         max_length=100,
-        description=(
-            "Optional canonical cuisine filter. Supported values: "
-            "'South Indian', 'North Indian', 'Chinese', 'Biryani', "
-            "'Street Food', 'Healthy', 'Seafood', 'Desserts'."
-        ),
+        description="Canonical cuisine: South Indian, North Indian, Chinese, Biryani, Street Food, Healthy, Seafood, Desserts.",
     )
     dish_query: str | None = Field(
         default=None,
         max_length=100,
-        description=(
-            "Specific dish name or meaningful dish substring only (e.g., 'chicken biryani', "
-            "'prawn curry', 'masala dosa', 'fried rice'). Leave null for meal-time words "
-            "('lunch', 'dinner', 'breakfast'), generic adjectives ('light', 'spicy', "
-            "'healthy'), category words ('dessert' — use cuisine='Desserts'), or restaurant names."
-        ),
+        description="Specific dish name only (e.g., 'chicken biryani'). Leave null for meal times ('lunch') or adjectives ('light', 'spicy').",
+    )
+    restaurant_query: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional restaurant name substring when user names a restaurant.",
     )
     min_price_paise: int | None = Field(
         default=None,
         ge=0,
-        description=(
-            "Optional minimum dish price in integer paise (1 INR = 100 paise; e.g., "
-            "₹150 = 15000 paise). Convert user-stated INR rupee amounts by multiplying by 100."
-        ),
+        description="Min price in integer paise (1 INR = 100 paise).",
     )
     max_price_paise: int | None = Field(
         default=None,
         ge=0,
-        description=(
-            "Optional maximum dish price in integer paise (1 INR = 100 paise; e.g., "
-            "₹300 = 30000 paise, ₹350 = 35000 paise, ₹150 = 15000 paise). Convert user-stated "
-            "INR rupee amounts by multiplying by 100; do not multiply values already in paise."
-        ),
+        description="Max price in integer paise (1 INR = 100 paise; e.g., ₹300 = 30000, ₹350 = 35000, ₹150 = 15000).",
     )
     diet: DietLiteral | None = None
     allergens: list[str] = Field(default_factory=list, max_length=20)
@@ -198,9 +191,13 @@ class _GetMenuArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     restaurant_id: str = Field(..., min_length=1, max_length=32)
+    dish_query: str | None = Field(default=None, max_length=100)
+    veg_type: Literal["veg", "egg", "nonveg"] | None = None
     diet: DietLiteral | None = None
     allergens: list[str] = Field(default_factory=list, max_length=20)
     available_only: bool = True
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=12, ge=1, le=25)
 
 
 class _AddToCartArgs(BaseModel):
@@ -300,18 +297,53 @@ def deterministic_mutation_id(
     return f"genie-{digest}-{tool_call_index}"
 
 
+def _slim_dish_for_model(dish: dict[str, Any]) -> dict[str, Any]:
+    """Drop redundant parent/boilerplate fields from per-dish AI tool items."""
+    out = {
+        k: v
+        for k, v in dish.items()
+        if k not in ("restaurant_id", "restaurant_name", "city", "cuisine", "source_price_rupees")
+    }
+    if out.get("safety_reason") == "No user allergens declared.":
+        out.pop("safety_reason", None)
+    return out
+
+
 def compact_tool_payload(
     payload: dict[str, Any],
     *,
     max_bytes: int = MAX_TOOL_PAYLOAD_BYTES,
     max_list_items: int = MAX_COMPACT_LIST_ITEMS,
 ) -> dict[str, Any]:
-    """Bound serialized tool payloads so large menus never blow model context."""
-    encoded = json.dumps(payload)
-    if len(encoded.encode("utf-8")) <= max_bytes:
-        return payload
-
+    """Bound and slim serialized tool payloads so menus fit fast within model context."""
     compacted = dict(payload)
+    if isinstance(compacted.get("items"), list):
+        slim_items: list[Any] = []
+        for idx, item in enumerate(compacted["items"]):
+            if not isinstance(item, dict):
+                slim_items.append(item)
+                continue
+            item_copy = dict(item)
+            if idx > 0 and "eta_assumptions" in item_copy:
+                item_copy.pop("eta_assumptions", None)
+            if isinstance(item_copy.get("matching_dishes"), list):
+                item_copy["matching_dishes"] = [
+                    _slim_dish_for_model(d) if isinstance(d, dict) else d
+                    for d in item_copy["matching_dishes"]
+                ]
+            slim_items.append(item_copy)
+        compacted["items"] = slim_items
+
+    if isinstance(compacted.get("dishes"), list):
+        compacted["dishes"] = [
+            _slim_dish_for_model(d) if isinstance(d, dict) else d
+            for d in compacted["dishes"]
+        ]
+
+    encoded = json.dumps(compacted)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return compacted
+
     for key in ("dishes", "items"):
         val = compacted.get(key)
         if isinstance(val, list) and len(val) > max_list_items:
@@ -410,14 +442,13 @@ def execute_genie_tool(
                     "VALIDATION_ERROR",
                     "spice_level_min cannot exceed spice_level_max.",
                 )
-            persisted_diet, persisted_allergens = record_session_safety_constraints(
+            profile = get_profile_for_user(db, user_id)
+            effective_diet, effective_allergens = get_effective_safety_constraints(
                 db,
                 user_id,
-                diet=args.diet,
-                allergens=list(args.allergens),
+                profile=profile,
                 conversation_id=conversation_id,
             )
-            profile = get_profile_for_user(db, user_id)
             effective_cuisine, effective_dish_query = normalize_search_filters(
                 args.cuisine, args.dish_query
             )
@@ -427,10 +458,11 @@ def execute_genie_tool(
                     city=args.city,
                     cuisine=effective_cuisine,
                     dish_query=effective_dish_query,
+                    restaurant_query=args.restaurant_query,
                     min_price_paise=args.min_price_paise,
                     max_price_paise=args.max_price_paise,
-                    diet=persisted_diet or args.diet,
-                    allergens=persisted_allergens or list(args.allergens),
+                    diet=args.diet,
+                    allergens=list(args.allergens),
                     min_rating=args.min_rating,
                     max_eta_minutes=args.max_eta_minutes,
                     spice_level_min=args.spice_level_min,
@@ -440,8 +472,8 @@ def execute_genie_tool(
                     page=args.page,
                     page_size=args.page_size,
                 ),
-                profile_diet=profile.diet if profile else None,
-                profile_allergens=profile.allergens if profile else None,
+                profile_diet=effective_diet,
+                profile_allergens=effective_allergens,
                 user_city=profile.city if profile else None,
                 user_lat=profile.lat if profile else None,
                 user_lng=profile.lng if profile else None,
@@ -454,24 +486,27 @@ def execute_genie_tool(
 
         if tool_name == "get_menu":
             args = _GetMenuArgs.model_validate(arguments)
-            persisted_diet, persisted_allergens = record_session_safety_constraints(
+            profile = get_profile_for_user(db, user_id)
+            effective_diet, effective_allergens = get_effective_safety_constraints(
                 db,
                 user_id,
-                diet=args.diet,
-                allergens=list(args.allergens),
+                profile=profile,
                 conversation_id=conversation_id,
             )
-            profile = get_profile_for_user(db, user_id)
             res = get_restaurant_menu(
                 db,
                 args.restaurant_id.strip(),
-                profile_diet=profile.diet if profile else None,
-                profile_allergens=profile.allergens if profile else None,
-                request_diet=persisted_diet or args.diet,
-                request_allergens=persisted_allergens or list(args.allergens),
+                profile_diet=effective_diet,
+                profile_allergens=effective_allergens,
+                request_diet=args.diet,
+                request_allergens=list(args.allergens),
                 user_lat=profile.lat if profile else None,
                 user_lng=profile.lng if profile else None,
                 available_only=args.available_only,
+                dish_query=args.dish_query,
+                veg_type=args.veg_type,
+                page=args.page,
+                page_size=args.page_size,
             )
             return ToolExecutionResult(
                 tool_call_id=tool_call_id,
@@ -486,24 +521,35 @@ def execute_genie_tool(
                 if client_turn_id is not None and client_turn_id.strip()
                 else str(turn_id)
             )
-            if args.diet is not None or args.allergens:
-                record_session_safety_constraints(
-                    db,
-                    user_id,
-                    diet=args.diet,
-                    allergens=list(args.allergens),
-                    conversation_id=conversation_id,
-                )
+            conv_diet, conv_allergens = get_conversation_safety_constraints(
+                db, user_id, conversation_id
+            )
+            merged_diet = merge_strictest_diet(conv_diet, args.diet)
+            merged_allergens = merge_allergens(conv_allergens, list(args.allergens))
             mut_req = CartMutationRequest(
                 dish_id=args.dish_id,
                 quantity=args.quantity,
                 mode=args.mode,
                 mutation_id=deterministic_mutation_id(conversation_id, turn_key, tool_call_index),
                 expected_version=args.expected_version,
-                diet=args.diet,
-                allergens=list(args.allergens),
+                diet=merged_diet,
+                allergens=merged_allergens,
             )
-            res = mutate_cart(db, user_id, mut_req)
+            mut_kwargs: dict[str, Any] = {}
+            if "persist_session_constraints_on_error" in inspect.signature(mutate_cart).parameters:
+                mut_kwargs["persist_session_constraints_on_error"] = False
+            try:
+                res = mutate_cart(db, user_id, mut_req, **mut_kwargs)
+            except CartServiceError:
+                if args.diet is not None or args.allergens:
+                    record_conversation_safety_constraints(
+                        db,
+                        user_id,
+                        conversation_id,
+                        diet=args.diet,
+                        allergens=list(args.allergens),
+                    )
+                raise
             return ToolExecutionResult(
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
@@ -521,13 +567,18 @@ def execute_genie_tool(
 
         if tool_name == "preview_order":
             args = _PreviewOrderArgs.model_validate(arguments)
+            conv_diet, conv_allergens = get_conversation_safety_constraints(
+                db, user_id, conversation_id
+            )
+            merged_diet = merge_strictest_diet(conv_diet, args.diet)
+            merged_allergens = merge_allergens(conv_allergens, list(args.allergens))
             res = order_preview_order(
                 db,
                 user_id,
                 is_eval=False,
                 approval_channel="pending",
-                extra_diet=args.diet,
-                extra_allergens=list(args.allergens),
+                extra_diet=merged_diet,
+                extra_allergens=merged_allergens,
             )
             return ToolExecutionResult(
                 tool_call_id=tool_call_id,

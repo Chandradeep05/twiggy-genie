@@ -15,6 +15,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Callable, Literal, Optional
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
@@ -30,8 +31,8 @@ from app.schemas.cart import CartMutationMode, CartMutationRequest
 from app.schemas.order import OrderPlaceRequest, OrderPreviewAcknowledgeRequest
 from app.services.cart_service import (
     CartServiceError,
+    get_effective_safety_constraints,
     mutate_cart,
-    record_session_safety_constraints,
     view_cart,
 )
 from app.services.catalog_service import (
@@ -152,10 +153,11 @@ def create_mcp_server(
         name="search_restaurants",
         description="Discover restaurants and up to 3 matching safe dishes per restaurant.",
     )
-    def search_restaurants(
+    async def search_restaurants(
         city: Optional[str] = None,
         cuisine: Optional[str] = None,
         dish_query: Optional[str] = None,
+        restaurant_query: Optional[str] = None,
         min_price_paise: Optional[int] = None,
         max_price_paise: Optional[int] = None,
         diet: Optional[DietLiteral] = None,
@@ -205,99 +207,110 @@ def create_mcp_server(
             return _tool_error("VALIDATION_ERROR", "page_size must be between 1 and 50.")
 
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                if diet is not None or allergens:
-                    persisted_diet, persisted_allergens = record_session_safety_constraints(
-                        db, user.user_id, diet=diet, allergens=list(allergens or [])
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    profile = get_profile_for_user(db, user.user_id)
+                    eff_diet, eff_allergens = get_effective_safety_constraints(
+                        db, user.user_id, profile=profile
                     )
-                else:
-                    persisted_diet, persisted_allergens = record_session_safety_constraints(
-                        db, user.user_id
+                    effective_cuisine, effective_dish_query = normalize_search_filters(
+                        cuisine, dish_query
                     )
-                profile = get_profile_for_user(db, user.user_id)
-                effective_cuisine, effective_dish_query = normalize_search_filters(
-                    cuisine, dish_query
-                )
-                result = catalog_search_restaurants(
-                    db,
-                    RestaurantSearchQuery(
-                        city=city,
-                        cuisine=effective_cuisine,
-                        dish_query=effective_dish_query,
-                        min_price_paise=min_price_paise,
-                        max_price_paise=max_price_paise,
-                        diet=persisted_diet or diet,
-                        allergens=persisted_allergens or list(allergens or []),
-                        min_rating=min_rating,
-                        max_eta_minutes=max_eta_minutes,
-                        spice_level_min=spice_level_min,
-                        spice_level_max=spice_level_max,
-                        price_band=price_band,
-                        open_only=open_only,
-                        page=page,
-                        page_size=page_size,
-                    ),
-                    profile_diet=profile.diet if profile else None,
-                    profile_allergens=profile.allergens if profile else None,
-                    user_city=profile.city if profile else None,
-                    user_lat=profile.lat if profile else None,
-                    user_lng=profile.lng if profile else None,
-                )
-                return _tool_ok(result.model_dump(mode="json"))
-        except ValueError as exc:
-            return _tool_error("VALIDATION_ERROR", str(exc))
-        except Exception as exc:
-            logger.error("mcp_search_restaurants_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to search restaurants.")
+                    result = catalog_search_restaurants(
+                        db,
+                        RestaurantSearchQuery(
+                            city=city,
+                            cuisine=effective_cuisine,
+                            dish_query=effective_dish_query,
+                            restaurant_query=restaurant_query,
+                            min_price_paise=min_price_paise,
+                            max_price_paise=max_price_paise,
+                            diet=diet,
+                            allergens=list(allergens or []),
+                            min_rating=min_rating,
+                            max_eta_minutes=max_eta_minutes,
+                            spice_level_min=spice_level_min,
+                            spice_level_max=spice_level_max,
+                            price_band=price_band,
+                            open_only=open_only,
+                            page=page,
+                            page_size=page_size,
+                        ),
+                        profile_diet=eff_diet,
+                        profile_allergens=eff_allergens,
+                        user_city=profile.city if profile else None,
+                        user_lat=profile.lat if profile else None,
+                        user_lng=profile.lng if profile else None,
+                    )
+                    return _tool_ok(result.model_dump(mode="json"))
+            except ValueError as exc:
+                return _tool_error("VALIDATION_ERROR", str(exc))
+            except Exception as exc:
+                logger.error("mcp_search_restaurants_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to search restaurants.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="get_menu",
         description="Retrieve a restaurant's menu keyed by dish_id with safety filtering.",
     )
-    def get_menu(
+    async def get_menu(
         restaurant_id: str,
+        dish_query: Optional[str] = None,
+        veg_type: Optional[Literal["veg", "egg", "nonveg"]] = None,
         diet: Optional[DietLiteral] = None,
         allergens: Optional[list[str]] = None,
         available_only: bool = True,
+        page: int = 1,
+        page_size: Optional[int] = None,
     ) -> CallToolResult:
         rid = restaurant_id.strip() if isinstance(restaurant_id, str) else ""
         if not rid or len(rid) > 32:
             return _tool_error(
                 "VALIDATION_ERROR", "restaurant_id must be a non-empty string (max 32 chars)."
             )
+        if page < 1:
+            return _tool_error("VALIDATION_ERROR", "page must be >= 1.")
+        if page_size is not None and not (1 <= page_size <= 50):
+            return _tool_error("VALIDATION_ERROR", "page_size must be between 1 and 50.")
 
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                if diet is not None or allergens:
-                    persisted_diet, persisted_allergens = record_session_safety_constraints(
-                        db, user.user_id, diet=diet, allergens=list(allergens or [])
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    profile = get_profile_for_user(db, user.user_id)
+                    eff_diet, eff_allergens = get_effective_safety_constraints(
+                        db, user.user_id, profile=profile
                     )
-                else:
-                    persisted_diet, persisted_allergens = record_session_safety_constraints(
-                        db, user.user_id
+                    result = get_restaurant_menu(
+                        db,
+                        rid,
+                        profile_diet=eff_diet,
+                        profile_allergens=eff_allergens,
+                        request_diet=diet,
+                        request_allergens=list(allergens or []),
+                        user_lat=profile.lat if profile else None,
+                        user_lng=profile.lng if profile else None,
+                        available_only=available_only,
+                        dish_query=dish_query,
+                        veg_type=veg_type,
+                        page=page,
+                        page_size=page_size,
                     )
-                profile = get_profile_for_user(db, user.user_id)
-                result = get_restaurant_menu(
-                    db,
-                    rid,
-                    profile_diet=profile.diet if profile else None,
-                    profile_allergens=profile.allergens if profile else None,
-                    request_diet=persisted_diet or diet,
-                    request_allergens=persisted_allergens or list(allergens or []),
-                    user_lat=profile.lat if profile else None,
-                    user_lng=profile.lng if profile else None,
-                    available_only=available_only,
-                )
-                return _tool_ok(result.model_dump(mode="json"))
-        except CatalogNotFoundError as exc:
-            return _tool_error("RESTAURANT_NOT_FOUND", str(exc))
-        except ValueError as exc:
-            return _tool_error("VALIDATION_ERROR", str(exc))
-        except Exception as exc:
-            logger.error("mcp_get_menu_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to retrieve restaurant menu.")
+                    return _tool_ok(result.model_dump(mode="json"))
+            except CatalogNotFoundError as exc:
+                return _tool_error("RESTAURANT_NOT_FOUND", str(exc))
+            except ValueError as exc:
+                return _tool_error("VALIDATION_ERROR", str(exc))
+            except Exception as exc:
+                logger.error("mcp_get_menu_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to retrieve restaurant menu.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="add_to_cart",
@@ -306,7 +319,7 @@ def create_mcp_server(
             "mutation_id is required; reuse the same mutation_id when retrying."
         ),
     )
-    def add_to_cart(
+    async def add_to_cart(
         dish_id: str,
         quantity: int,
         mutation_id: str,
@@ -329,29 +342,37 @@ def create_mcp_server(
             return _tool_error("VALIDATION_ERROR", exc.errors()[0]["msg"])
 
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                return _tool_ok(mutate_cart(db, user.user_id, req).model_dump(mode="json"))
-        except CartServiceError as exc:
-            return _tool_error(exc.code, exc.message, details=exc.details)
-        except Exception as exc:
-            logger.error("mcp_add_to_cart_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to update cart.")
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    return _tool_ok(mutate_cart(db, user.user_id, req).model_dump(mode="json"))
+            except CartServiceError as exc:
+                return _tool_error(exc.code, exc.message, details=exc.details)
+            except Exception as exc:
+                logger.error("mcp_add_to_cart_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to update cart.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="view_cart",
         description="Return the authenticated user's authoritative cart state and live totals.",
     )
-    def mcp_view_cart() -> CallToolResult:
+    async def mcp_view_cart() -> CallToolResult:
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                return _tool_ok(view_cart(db, user.user_id).model_dump(mode="json"))
-        except CartServiceError as exc:
-            return _tool_error(exc.code, exc.message, details=exc.details)
-        except Exception as exc:
-            logger.error("mcp_view_cart_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to retrieve cart.")
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    return _tool_ok(view_cart(db, user.user_id).model_dump(mode="json"))
+            except CartServiceError as exc:
+                return _tool_error(exc.code, exc.message, details=exc.details)
+            except Exception as exc:
+                logger.error("mcp_view_cart_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to retrieve cart.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="preview_order",
@@ -360,7 +381,7 @@ def create_mcp_server(
             "independent budget/high-value acknowledgements for an existing preview_session_id."
         ),
     )
-    def preview_order(
+    async def preview_order(
         preview_session_id: Optional[str] = None,
         acknowledge_budget_exceeded: bool = False,
         acknowledge_high_value: bool = False,
@@ -375,47 +396,51 @@ def create_mcp_server(
 
         user = get_current_mcp_user()
         is_eval = user.auth_method == "opaque_token" and user.is_eval
-        try:
-            with _db_session() as db:
-                if preview_session_id is None:
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    if preview_session_id is None:
+                        return _tool_ok(
+                            order_preview_order(
+                                db,
+                                user.user_id,
+                                is_eval=is_eval,
+                                approval_channel="eval_mcp" if is_eval else "pending",
+                                extra_diet=diet,
+                                extra_allergens=list(allergens or []),
+                            ).model_dump(mode="json")
+                        )
+
+                    parsed = _parse_uuid(preview_session_id, "preview_session_id")
+                    if isinstance(parsed, CallToolResult):
+                        return parsed
+                    ack_req = OrderPreviewAcknowledgeRequest(
+                        acknowledge_budget_exceeded=acknowledge_budget_exceeded,
+                        acknowledge_high_value=acknowledge_high_value,
+                    )
                     return _tool_ok(
-                        order_preview_order(
+                        acknowledge_preview(
                             db,
                             user.user_id,
+                            parsed,
+                            ack_req,
                             is_eval=is_eval,
-                            approval_channel="eval_mcp" if is_eval else "pending",
-                            extra_diet=diet,
-                            extra_allergens=list(allergens or []),
+                            approval_channel="eval_mcp" if is_eval else "mcp",
                         ).model_dump(mode="json")
                     )
+            except OrderServiceError as exc:
+                return _tool_error(
+                    exc.code,
+                    exc.message,
+                    existing_order_id=exc.existing_order_id,
+                    details=exc.details,
+                )
+            except Exception as exc:
+                logger.error("mcp_preview_order_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to preview order.")
 
-                parsed = _parse_uuid(preview_session_id, "preview_session_id")
-                if isinstance(parsed, CallToolResult):
-                    return parsed
-                ack_req = OrderPreviewAcknowledgeRequest(
-                    acknowledge_budget_exceeded=acknowledge_budget_exceeded,
-                    acknowledge_high_value=acknowledge_high_value,
-                )
-                return _tool_ok(
-                    acknowledge_preview(
-                        db,
-                        user.user_id,
-                        parsed,
-                        ack_req,
-                        is_eval=is_eval,
-                        approval_channel="eval_mcp" if is_eval else "mcp",
-                    ).model_dump(mode="json")
-                )
-        except OrderServiceError as exc:
-            return _tool_error(
-                exc.code,
-                exc.message,
-                existing_order_id=exc.existing_order_id,
-                details=exc.details,
-            )
-        except Exception as exc:
-            logger.error("mcp_preview_order_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to preview order.")
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="place_order",
@@ -424,7 +449,7 @@ def create_mcp_server(
             "Requires explicit human confirmation."
         ),
     )
-    def place_order(
+    async def place_order(
         confirmation_id: str,
         customer_instructions: Optional[str] = None,
     ) -> CallToolResult:
@@ -441,33 +466,37 @@ def create_mcp_server(
 
         user = get_current_mcp_user()
         is_eval = user.auth_method == "opaque_token" and user.is_eval
-        try:
-            with _db_session() as db:
-                return _tool_ok(
-                    order_place_order(
-                        db,
-                        user.user_id,
-                        req,
-                        is_eval=is_eval,
-                        caller_channel="eval_mcp" if is_eval else "mcp",
-                    ).model_dump(mode="json")
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    return _tool_ok(
+                        order_place_order(
+                            db,
+                            user.user_id,
+                            req,
+                            is_eval=is_eval,
+                            caller_channel="eval_mcp" if is_eval else "mcp",
+                        ).model_dump(mode="json")
+                    )
+            except OrderServiceError as exc:
+                return _tool_error(
+                    exc.code,
+                    exc.message,
+                    existing_order_id=exc.existing_order_id,
+                    details=exc.details,
                 )
-        except OrderServiceError as exc:
-            return _tool_error(
-                exc.code,
-                exc.message,
-                existing_order_id=exc.existing_order_id,
-                details=exc.details,
-            )
-        except Exception as exc:
-            logger.error("mcp_place_order_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to place order.")
+            except Exception as exc:
+                logger.error("mcp_place_order_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to place order.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="track_order",
         description="Track a specific order by order_id, or list recent orders when omitted.",
     )
-    def track_order(
+    async def track_order(
         order_id: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
@@ -478,50 +507,58 @@ def create_mcp_server(
             return _tool_error("VALIDATION_ERROR", "page_size must be between 1 and 50.")
 
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                if order_id is None:
-                    return _tool_ok(
-                        list_orders(db, user.user_id, page=page, page_size=page_size).model_dump(
-                            mode="json"
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    if order_id is None:
+                        return _tool_ok(
+                            list_orders(db, user.user_id, page=page, page_size=page_size).model_dump(
+                                mode="json"
+                            )
                         )
-                    )
-                parsed = _parse_uuid(order_id, "order_id")
-                if isinstance(parsed, CallToolResult):
-                    return parsed
-                return _tool_ok(get_order(db, user.user_id, parsed).model_dump(mode="json"))
-        except OrderServiceError as exc:
-            return _tool_error(
-                exc.code,
-                exc.message,
-                existing_order_id=exc.existing_order_id,
-                details=exc.details,
-            )
-        except Exception as exc:
-            logger.error("mcp_track_order_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to track order.")
+                    parsed = _parse_uuid(order_id, "order_id")
+                    if isinstance(parsed, CallToolResult):
+                        return parsed
+                    return _tool_ok(get_order(db, user.user_id, parsed).model_dump(mode="json"))
+            except OrderServiceError as exc:
+                return _tool_error(
+                    exc.code,
+                    exc.message,
+                    existing_order_id=exc.existing_order_id,
+                    details=exc.details,
+                )
+            except Exception as exc:
+                logger.error("mcp_track_order_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to track order.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     @mcp.tool(
         name="cancel_order",
         description="Cancel an owned order if its current status is PLACED or ACCEPTED.",
     )
-    def cancel_order(order_id: str) -> CallToolResult:
+    async def cancel_order(order_id: str) -> CallToolResult:
         parsed = _parse_uuid(order_id, "order_id")
         if isinstance(parsed, CallToolResult):
             return parsed
         user = get_current_mcp_user()
-        try:
-            with _db_session() as db:
-                return _tool_ok(order_cancel_order(db, user.user_id, parsed).model_dump(mode="json"))
-        except OrderServiceError as exc:
-            return _tool_error(
-                exc.code,
-                exc.message,
-                existing_order_id=exc.existing_order_id,
-                details=exc.details,
-            )
-        except Exception as exc:
-            logger.error("mcp_cancel_order_error error_type=%s", type(exc).__name__)
-            return _tool_error("INTERNAL_ERROR", "Failed to cancel order.")
+
+        def _run() -> CallToolResult:
+            try:
+                with _db_session() as db:
+                    return _tool_ok(order_cancel_order(db, user.user_id, parsed).model_dump(mode="json"))
+            except OrderServiceError as exc:
+                return _tool_error(
+                    exc.code,
+                    exc.message,
+                    existing_order_id=exc.existing_order_id,
+                    details=exc.details,
+                )
+            except Exception as exc:
+                logger.error("mcp_cancel_order_error error_type=%s", type(exc).__name__)
+                return _tool_error("INTERNAL_ERROR", "Failed to cancel order.")
+
+        return await anyio.to_thread.run_sync(_run)
 
     return mcp

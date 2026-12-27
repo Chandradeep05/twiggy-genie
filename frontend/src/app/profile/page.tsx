@@ -172,7 +172,8 @@ export default function ProfilePage() {
             {isOnboarding ? "Complete Your Profile" : "Profile & Dietary Preferences"}
           </h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            These preferences guide backend safety checks and default delivery details.
+            Persistent account-wide dietary preferences, allergens, and delivery defaults. One-off
+            chat filters and temporary meal preferences are managed separately in each chat/cart.
           </p>
         </div>
 

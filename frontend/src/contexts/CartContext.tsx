@@ -133,6 +133,7 @@ export interface CartContextValue {
   setItemQuantity: (dishId: string, quantity: number) => Promise<void>;
   removeItem: (dishId: string) => Promise<void>;
   clearCart: () => Promise<void>;
+  clearCartRestrictions: () => Promise<void>;
   dismissMutationError: () => void;
 }
 
@@ -405,6 +406,45 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     }
   }, [apiClient, executeRefresh]);
 
+  const clearCartRestrictions = useCallback(async () => {
+    const requestUserId = currentUserIdRef.current;
+    if (!requestUserId || mutatingRef.current) return;
+
+    mutatingRef.current = true;
+    const seq = ++requestSeqRef.current;
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
+    dispatch({ type: "MUTATION_START", target: "__restrictions__" });
+
+    try {
+      const updated = await apiClient.clearCartRestrictions(controller.signal);
+      if (
+        controller.signal.aborted ||
+        currentUserIdRef.current !== requestUserId ||
+        seq < latestAppliedSeqRef.current
+      ) {
+        return;
+      }
+      latestAppliedSeqRef.current = seq;
+      dispatch({ type: "MUTATION_SUCCESS", cart: updated, updatedAt: new Date().toISOString() });
+    } catch (err) {
+      if (controller.signal.aborted || currentUserIdRef.current !== requestUserId) return;
+      dispatch({
+        type: "MUTATION_ERROR",
+        error: {
+          code: err instanceof ApiError ? err.code : "RESTRICTION_CLEAR_FAILED",
+          message: err instanceof Error ? err.message : "Could not clear temporary restrictions.",
+        },
+        markStale: false,
+      });
+    } finally {
+      if (mutationAbortRef.current === controller) {
+        mutationAbortRef.current = null;
+        mutatingRef.current = false;
+      }
+    }
+  }, [apiClient]);
+
   const dismissMutationError = useCallback(() => {
     dispatch({ type: "CLEAR_MUTATION_ERROR" });
   }, []);
@@ -417,6 +457,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       setItemQuantity,
       removeItem,
       clearCart,
+      clearCartRestrictions,
       dismissMutationError,
     }),
     [
@@ -426,6 +467,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       setItemQuantity,
       removeItem,
       clearCart,
+      clearCartRestrictions,
       dismissMutationError,
     ]
   );

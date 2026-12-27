@@ -454,7 +454,7 @@ def test_mcp_pg_db_session_enforces_statement_and_lock_timeouts_without_leak(pg5
     try:
         with TestClient(app) as client:
             tok, _uid = _provision_eval_token(client, diet="nonveg")
-            # Tighten diet="veg" so record_session_safety_constraints commits tx1 before catalog search (tx2).
+            # Pure search_restaurants runs a single read-only tx with timeouts active.
             err, data = _call_tool(
                 client,
                 tok,
@@ -463,6 +463,17 @@ def test_mcp_pg_db_session_enforces_statement_and_lock_timeouts_without_leak(pg5
             )
             assert not err and len(data["items"]) == 1
             assert observed_timeouts == [("10s", "5s")]
+            assert tiny_engine.pool.checkedout() == 0
+
+            # Second tool call (write tx via add_to_cart) also inherits timeouts without leaking.
+            dish_id = data["items"][0]["matching_dishes"][0]["dish_id"]
+            err_add, _ = _call_tool(
+                client,
+                tok,
+                "add_to_cart",
+                {"dish_id": dish_id, "quantity": 1, "mutation_id": "mcp-to-tx2"},
+            )
+            assert not err_add
             assert tiny_engine.pool.checkedout() == 0
 
             # Raw connection checkout from same pool must NOT inherit leaked session timeouts.

@@ -60,13 +60,25 @@ from app.schemas.cart import (
     CartResponse,
     CartRestaurantSummary,
 )
+from app.schemas.restrictions import (
+    CartRestrictionsSummary,
+    ConversationRestrictionsSummary,
+    EffectiveRestrictionsSummary,
+    ProfileRestrictionsSummary,
+    RestrictionsSummaryResponse,
+)
 from app.services.eta_service import calculate_eta, is_restaurant_open_at
-from app.services.profile_service import get_profile_for_user
+from app.services.profile_service import (
+    ProfileUpdateData,
+    get_profile_for_user,
+    upsert_profile_for_user,
+)
 from app.services.safety_service import (
     check_dish_allergens,
     is_diet_compatible,
     merge_allergens,
     merge_strictest_diet,
+    normalize_user_allergens,
 )
 
 DELIVERY_FEE_PAISE = 3000
@@ -209,6 +221,42 @@ def _effective_profile_safety(
     return merged_diet, combined, bool(combined)
 
 
+def record_conversation_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    *,
+    diet: Optional[str] = None,
+    allergens: Optional[list[str]] = None,
+) -> tuple[Optional[str], list[str]]:
+    """Record temporary meal/chat safety restrictions strictly on the owned conversation.
+
+    Unlike ``record_session_safety_constraints``, this NEVER creates or mutates
+    ``carts`` or persistent ``profiles``. Constraints remain scoped to this
+    conversation until promoted or explicitly cleared/retracted.
+    """
+    norm_diet = merge_strictest_diet(diet)
+    norm_allergens = merge_allergens(allergens)
+    conv = db.execute(
+        select(Conversation)
+        .where(Conversation.id == conversation_id, Conversation.user_id == user_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if conv is None:
+        return norm_diet, norm_allergens
+
+    if norm_diet is not None or norm_allergens:
+        new_cd = merge_strictest_diet(conv.constraint_diet, norm_diet)
+        new_ca = merge_allergens(list(conv.constraint_allergens or []), norm_allergens)
+        if new_cd != conv.constraint_diet or set(new_ca) != set(conv.constraint_allergens or []):
+            conv.constraint_diet = new_cd
+            conv.constraint_allergens = new_ca
+            conv.updated_at = func.now()
+            db.commit()
+
+    return conv.constraint_diet, list(conv.constraint_allergens or [])
+
+
 def record_session_safety_constraints(
     db: Session,
     user_id: uuid.UUID,
@@ -219,9 +267,8 @@ def record_session_safety_constraints(
 ) -> tuple[Optional[str], list[str]]:
     """Persist strictest diet and union of allergens onto cart (and conversation if provided).
 
-    Strictly monotonic: never removes or weakens previously declared constraints,
-    and avoids creating a cart row when the incoming values do not tighten
-    beyond the user's existing profile and cart constraints.
+    Used strictly for cart/order-level session binding or explicit updates — NEVER
+    called by read-only search or menu discovery endpoints.
     """
     norm_diet = merge_strictest_diet(diet)
     norm_allergens = merge_allergens(allergens)
@@ -307,23 +354,341 @@ def _is_constraint_only_cart(
     )
 
 
+def get_conversation_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    conversation_id: Optional[uuid.UUID],
+) -> tuple[Optional[str], list[str]]:
+    """Strictly read-only helper returning temporary constraints on an owned conversation."""
+    if db is None or conversation_id is None or not isinstance(db, Session):
+        return None, []
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+    if conv is None:
+        return None, []
+    return conv.constraint_diet, list(conv.constraint_allergens or [])
+
+
 def get_effective_safety_constraints(
     db: Session,
     user_id: uuid.UUID,
     profile: Optional[Profile] = None,
+    *,
+    conversation_id: Optional[uuid.UUID] = None,
 ) -> tuple[Optional[str], list[str]]:
-    """Strictly read-only helper merging profile and persisted cart/session constraints."""
+    """Strictly read-only helper merging profile, cart, and optional conversation constraints."""
+    if db is None:
+        return (
+            profile.diet if profile is not None else None,
+            list(profile.allergens or []) if profile is not None else [],
+        )
     resolved_profile = profile if profile is not None else get_profile_for_user(db, user_id)
     cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    conv_diet, conv_allergens = get_conversation_safety_constraints(
+        db, user_id, conversation_id
+    )
+
     merged_diet = merge_strictest_diet(
         resolved_profile.diet if resolved_profile else None,
         cart.active_diet if cart is not None else None,
+        conv_diet,
     )
     merged_allergens = merge_allergens(
         list(resolved_profile.allergens or []) if resolved_profile else [],
         list(cart.active_allergens or []) if cart is not None else [],
+        conv_allergens,
     )
     return merged_diet, merged_allergens
+
+
+def clear_cart_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    clear_diet: bool = True,
+    clear_allergens: bool = True,
+    remove_allergens: Optional[list[str]] = None,
+) -> CartResponse:
+    """Explicitly retract temporary cart-scoped diet and/or allergen restrictions.
+
+    Never weakens persistent ``Profile`` restrictions. Invalidates active previews
+    and unused confirmations on the cart so stale pricing/safety snapshots cannot
+    be replayed after changing restrictions.
+    """
+    try:
+        cart = db.execute(
+            select(Cart).where(Cart.user_id == user_id).with_for_update()
+        ).scalar_one_or_none()
+        if cart is None:
+            return _empty_cart_response(cart_id=None, version=0)
+
+        items = _lock_cart_items(db, cart.id)
+        changed = False
+
+        if clear_diet and cart.active_diet is not None:
+            cart.active_diet = None
+            changed = True
+
+        existing_allergens = list(cart.active_allergens or [])
+        if remove_allergens:
+            to_remove = set(merge_allergens(remove_allergens))
+            remaining = [a for a in existing_allergens if a not in to_remove]
+            if len(remaining) != len(existing_allergens):
+                cart.active_allergens = remaining
+                changed = True
+        elif clear_allergens and existing_allergens:
+            cart.active_allergens = []
+            changed = True
+
+        if changed:
+            cart.updated_at = func.now()
+            invalidate_cart_previews_and_confirmations(db, cart.id)
+            db.commit()
+        else:
+            db.rollback()
+
+        profile = get_profile_for_user(db, user_id)
+        constraint_only = _is_constraint_only_cart(
+            db, cart, created_now=False, items=items
+        )
+        return _build_cart_response(
+            db, cart, items, profile, virtual_empty=constraint_only
+        )
+    except Exception:
+        db.rollback()
+        raise
+
+
+def clear_conversation_safety_constraints(
+    db: Session,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    *,
+    clear_diet: bool = True,
+    clear_allergens: bool = True,
+    remove_allergens: Optional[list[str]] = None,
+) -> Optional[Conversation]:
+    """Explicitly retract temporary restrictions stored on an owned conversation."""
+    try:
+        conv = db.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id, Conversation.user_id == user_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if conv is None:
+            return None
+
+        changed = False
+        if clear_diet and conv.constraint_diet is not None:
+            conv.constraint_diet = None
+            changed = True
+
+        existing_allergens = list(conv.constraint_allergens or [])
+        if remove_allergens:
+            to_remove = set(merge_allergens(remove_allergens))
+            remaining = [a for a in existing_allergens if a not in to_remove]
+            if len(remaining) != len(existing_allergens):
+                conv.constraint_allergens = remaining
+                changed = True
+        elif clear_allergens and existing_allergens:
+            conv.constraint_allergens = []
+            changed = True
+
+        if changed:
+            conv.updated_at = func.now()
+            db.commit()
+            db.refresh(conv)
+        else:
+            db.rollback()
+        return conv
+    except Exception:
+        db.rollback()
+        raise
+
+
+def get_user_restrictions_summary(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    conversation_id: Optional[uuid.UUID] = None,
+) -> RestrictionsSummaryResponse:
+    """Return a clean breakdown of account, cart, conversation, and effective restrictions."""
+    profile = get_profile_for_user(db, user_id)
+    cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    has_items = False
+    if cart is not None:
+        has_items = (
+            db.execute(
+                select(CartItem.id).where(CartItem.cart_id == cart.id).limit(1)
+            ).scalar_one_or_none()
+            is not None
+        )
+
+    conv: Optional[Conversation] = None
+    if conversation_id is not None:
+        conv = db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+        ).scalar_one_or_none()
+        if conv is None:
+            raise CartServiceError(
+                "CONVERSATION_NOT_FOUND",
+                "Conversation not found.",
+                http_status=404,
+            )
+
+    prof_diet = profile.diet if profile else "nonveg"
+    prof_allergens = list(profile.allergens or []) if profile else []
+    prof_norm = normalize_user_allergens(prof_allergens)
+
+    cart_diet = cart.active_diet if cart is not None else None
+    cart_allergens = list(cart.active_allergens or []) if cart is not None else []
+    cart_norm = normalize_user_allergens(cart_allergens)
+
+    conv_summary: Optional[ConversationRestrictionsSummary] = None
+    if conv is not None:
+        conv_allergens = list(conv.constraint_allergens or [])
+        conv_norm = normalize_user_allergens(conv_allergens)
+        conv_summary = ConversationRestrictionsSummary(
+            conversation_id=conv.id,
+            constraint_diet=conv.constraint_diet,
+            constraint_allergens=conv_allergens,
+            unsupported_allergens=conv_norm.unsupported,
+        )
+
+    eff_diet = (
+        merge_strictest_diet(
+            profile.diet if profile else None,
+            cart_diet,
+            conv.constraint_diet if conv is not None else None,
+        )
+        or (profile.diet if profile else "nonveg")
+    )
+    eff_allergens = merge_allergens(
+        prof_allergens,
+        cart_allergens,
+        list(conv.constraint_allergens or []) if conv is not None else [],
+    )
+    eff_norm = normalize_user_allergens(eff_allergens)
+
+    return RestrictionsSummaryResponse(
+        profile=ProfileRestrictionsSummary(
+            diet=prof_diet,
+            allergens=prof_allergens,
+            unsupported_allergens=prof_norm.unsupported,
+        ),
+        cart=CartRestrictionsSummary(
+            active_diet=cart_diet,
+            active_allergens=cart_allergens,
+            unsupported_allergens=cart_norm.unsupported,
+            has_items=has_items,
+        ),
+        conversation=conv_summary,
+        effective=EffectiveRestrictionsSummary(
+            diet=eff_diet,
+            allergens=eff_allergens,
+            unsupported_allergens=eff_norm.unsupported,
+        ),
+    )
+
+
+def promote_restrictions_to_profile(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    promote_diet: bool = False,
+    allergens: Optional[list[str]] = None,
+    conversation_id: Optional[uuid.UUID] = None,
+    clear_temporary_after_promote: bool = False,
+) -> tuple[Profile, RestrictionsSummaryResponse]:
+    """Explicitly promote selected temporary cart/conversation restrictions to persistent Profile."""
+    profile = get_profile_for_user(db, user_id)
+    if profile is None:
+        raise CartServiceError(
+            "PROFILE_NOT_FOUND",
+            "Create a profile before saving permanent restrictions.",
+            http_status=404,
+        )
+
+    cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+    conv: Optional[Conversation] = None
+    if conversation_id is not None:
+        conv = db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+        ).scalar_one_or_none()
+        if conv is None:
+            raise CartServiceError(
+                "CONVERSATION_NOT_FOUND",
+                "Conversation not found.",
+                http_status=404,
+            )
+
+    new_diet = profile.diet
+    if promote_diet:
+        temp_diet = merge_strictest_diet(
+            cart.active_diet if cart is not None else None,
+            conv.constraint_diet if conv is not None else None,
+        )
+        if temp_diet is not None:
+            new_diet = merge_strictest_diet(profile.diet, temp_diet) or profile.diet
+
+    temp_allergens = merge_allergens(
+        list(cart.active_allergens or []) if cart is not None else [],
+        list(conv.constraint_allergens or []) if conv is not None else [],
+    )
+    if allergens is not None:
+        requested = set(merge_allergens(allergens))
+        selected_allergens = [a for a in temp_allergens if a in requested]
+    else:
+        selected_allergens = temp_allergens
+
+    updated_allergens = merge_allergens(list(profile.allergens or []), selected_allergens)
+    updated_profile = upsert_profile_for_user(
+        db,
+        user_id,
+        ProfileUpdateData(
+            diet=new_diet,
+            allergens=updated_allergens,
+            city=profile.city,
+            delivery_address=profile.delivery_address,
+            lat=profile.lat,
+            lng=profile.lng,
+            default_budget_paise=profile.default_budget_paise,
+        ),
+    )
+    db.commit()
+    db.refresh(updated_profile)
+
+    if clear_temporary_after_promote:
+        clear_cart_safety_constraints(
+            db,
+            user_id,
+            clear_diet=promote_diet,
+            clear_allergens=(allergens is None),
+            remove_allergens=allergens if allergens else None,
+        )
+        if conv is not None:
+            clear_conversation_safety_constraints(
+                db,
+                user_id,
+                conv.id,
+                clear_diet=promote_diet,
+                clear_allergens=(allergens is None),
+                remove_allergens=allergens if allergens else None,
+            )
+
+    return updated_profile, get_user_restrictions_summary(
+        db, user_id, conversation_id=conversation_id
+    )
 
 
 def _build_cart_response(
@@ -774,6 +1139,7 @@ def mutate_cart(
     request: CartMutationRequest,
     *,
     now_utc: Optional[datetime] = None,
+    persist_session_constraints_on_error: bool = True,
 ) -> CartResponse:
     """Atomically add, set, or remove a cart item with idempotency and safety checks."""
     req_diet = merge_strictest_diet(getattr(request, "diet", None))
@@ -973,8 +1339,9 @@ def mutate_cart(
         return result
     except CartServiceError:
         db.rollback()
-        # Preserve newly declared safety constraints even when the dish mutation is rejected.
-        if constraints_tightened:
+        # Preserve newly declared safety constraints even when the dish mutation is rejected,
+        # unless the caller is conversation-scoped (where constraints stay on the Conversation).
+        if constraints_tightened and persist_session_constraints_on_error:
             record_session_safety_constraints(
                 db, user_id, diet=req_diet, allergens=req_allergens
             )
@@ -1018,11 +1385,14 @@ def clear_cart(
                 },
             )
 
-        state_changed = bool(items) or cart.restaurant_id is not None
+        has_temp_constraints = (cart.active_diet is not None) or bool(cart.active_allergens)
+        state_changed = bool(items) or cart.restaurant_id is not None or has_temp_constraints
         if state_changed:
             for ci in items:
                 db.delete(ci)
             cart.restaurant_id = None
+            cart.active_diet = None
+            cart.active_allergens = []
             if not (created_now or constraint_only):
                 cart.version = cart.version + 1
                 invalidate_cart_previews_and_confirmations(db, cart.id)

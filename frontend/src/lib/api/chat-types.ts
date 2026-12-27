@@ -17,6 +17,8 @@ export interface ConversationResponse {
   id: string;
   title: string | null;
   active_turn_id: string | null;
+  constraint_diet?: string | null;
+  constraint_allergens?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -222,6 +224,12 @@ export function isConversationResponse(value: unknown): value is ConversationRes
     typeof v.id === "string" &&
     (v.title === null || typeof v.title === "string") &&
     (v.active_turn_id === null || typeof v.active_turn_id === "string") &&
+    (v.constraint_diet === undefined ||
+      v.constraint_diet === null ||
+      typeof v.constraint_diet === "string") &&
+    (v.constraint_allergens === undefined ||
+      (Array.isArray(v.constraint_allergens) &&
+        v.constraint_allergens.every((a) => typeof a === "string"))) &&
     typeof v.created_at === "string" &&
     typeof v.updated_at === "string"
   );

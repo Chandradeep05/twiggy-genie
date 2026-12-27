@@ -13,10 +13,10 @@ Use this walkthrough to verify Twiggy Genie's conversational commerce workflow, 
    - On `/profile`, set **Diet:** `veg`, **Allergens:** none (`[]`), **City:** `Mumbai`, **Delivery Address:** `24 Marine Drive, Mumbai`, **Default Budget:** `600` (`60000` paise), and save.
 2. **Search Restaurants & Apply Dietary / Budget Filters (`/`):**
    - Prompt Genie: `"Show vegetarian dishes in Mumbai under 300"`
-   - **Expected:** Calls `search_restaurants(city="Mumbai", diet="veg", max_price_paise=30000)`—converting rupees to paise directly without asking currency questions. (Note: safety restrictions are monotonic—if a stricter diet such as `veg` or `jain` is requested during a session, it persists for that cart/conversation and cannot weaken back to `nonveg`.)
-3. **Browse Cuisine & Menus:**
+   - **Expected:** Calls `search_restaurants(city="Mumbai", diet="veg", max_price_paise=30000)`—converting rupees to paise directly without asking currency questions. One-off search filters apply only to that query and do not overwrite your saved Profile or leak into unrelated conversations; temporary chat or cart restrictions appear in their dedicated banners and can be cleared cleanly via UI **Clear** controls.
+3. **Browse Cuisine & Paginated Menus:**
    - Prompt Genie: `"Find Desserts in Bengaluru"` or `"Show the menu for that restaurant"`
-   - **Expected:** Routes `"Desserts"` to `cuisine="Desserts"` (instead of `dish_query`) or calls `get_menu(restaurant_id=...)` keyed by `dish_id`.
+   - **Expected:** Routes `"Desserts"` to `cuisine="Desserts"` (instead of `dish_query`) or calls paginated/filtered `get_menu(restaurant_id=..., page=1, page_size=12)` keyed by `dish_id` (or `restaurant_query` when naming a restaurant).
 4. **Add Dishes & Inspect Cart (`LiveCartPanel`):**
    - Prompt Genie: `"Add 2 veg dishes in Mumbai under 300"` (or pick a returned vegetarian `dish_id` from Step 2 and ask `"Add 2 of that dish to my cart"`).
    - **Expected:** Genie calls `search_restaurants` (or uses the returned `dish_id`) → `add_to_cart(dish_id=..., quantity=2)` → `view_cart`. The persistent right-hand cart panel updates automatically to `version: 1`, displaying line items, ₹30 (`3000` paise) simulated delivery fee, and authoritative payable total.

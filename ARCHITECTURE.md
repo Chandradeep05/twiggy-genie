@@ -38,14 +38,14 @@ flowchart LR
 - **`auth/`:** Deterministic JWT vs. opaque `tg_` bearer classification (`dependencies.py`, `jwt_auth.py`, `token_auth.py`, `rate_limit.py`). Failed JWTs return `401 UNAUTHENTICATED` immediately without opaque-token fallthrough.
 - **`services/`:**
   - `safety_service.py`: Dietary compatibility (`veg`, `egg`, `nonveg`, `jain`), controlled allergen synonym normalization, clause-based chat constraint extraction, and canonical 8-condition `DEC-05` allergen checks.
-  - `catalog_service.py`: Parameterized SQL restaurant discovery, dish search, and menu retrieval excluding untrusted `restaurants.description` from AI payloads.
+  - `catalog_service.py`: Parameterized SQL restaurant discovery (including `restaurant_query`), dish search, and paginated/filtered menu retrieval (`page`, `page_size`, `veg_type`, `dish_query`) excluding untrusted `restaurants.description` from AI payloads.
   - `eta_service.py`: IST (`Asia/Kolkata`) operating-hours evaluator (including overnight schedules) + injectable evaluation clock (`override_eval_clock`) + Haversine/city ETA simulator (`DEC-03`).
-  - `cart_service.py`: `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE` cart locking, monotonic `carts.version`, `mutation_id` idempotency with safety-inclusive fingerprints, monotonic session safety constraints, and server-side total calculation.
-  - `order_service.py`: 5-minute `order_preview_sessions`, budget and `> ₹2,000` (`200000` paise) acknowledgements, mandatory `approval_channel`, deadlock-free `carts -> confirmations` row locking, `UNIQUE(orders.confirmation_id)`, `CONFIRMATION_ALREADY_USED` replay lookup, and `DEC-04` deterministic time-derived status progression.
-  - `conversation_service.py`: Conversation CRUD, turn-boundary history windowing (`DEFAULT_HISTORY_MAX_MESSAGES = 20`), interrupted unpaired `tool_call` filtering (`rows_to_provider_messages`), and grounded `build_system_prompt()`.
-  - `genie_orchestrator.py`: Lease-fenced multi-iteration tool loop (`max_tool_calls_per_turn = 12`, `tool_timeout_seconds = 10.0`, `ai_max_tool_iterations = 8`), duplicate recovered-turn `add_to_cart` protection, and `SET LOCAL statement_timeout='10000'` / `lock_timeout='5000'` per tool DB session.
-- **`ai/`:** `provider.py` (`FallbackAIProvider`, error classification, telemetry), `gemini_provider.py` (`v1beta`, camelCase `functionDeclarations`, thought signatures, `HttpRetryOptions(attempts=1)`), `groq_provider.py` (incremental tool-call assembly), and `tool_registry.py` (`GENIE_ALLOWED_TOOLS`, `normalize_search_filters`, `compact_tool_payload`).
-- **`mcp/`:** `server.py` (8-tool `FastMCP` server with `after_begin` PG timeout listener and shared `normalize_search_filters`), `auth.py` (`MCPAuthASGIMiddleware` + `current_mcp_user` ContextVar).
+  - `cart_service.py`: `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE` cart locking, monotonic `carts.version`, `mutation_id` idempotency with safety-inclusive fingerprints, separated conversation vs. cart temporary restriction lifecycles, explicit restriction retraction/promotion helpers, and server-side total calculation.
+  - `order_service.py`: 5-minute `order_preview_sessions`, budget warning (`BUDGET_EXCEEDED`) and `> ₹2,000` (`200000` paise) acknowledgements, mandatory `approval_channel`, deadlock-free `carts -> confirmations` row locking, `UNIQUE(orders.confirmation_id)`, `CONFIRMATION_ALREADY_USED` replay lookup, and `DEC-04` deterministic time-derived status progression.
+  - `conversation_service.py`: Conversation CRUD, turn-boundary history windowing (`DEFAULT_HISTORY_MAX_MESSAGES = 20`), interrupted unpaired `tool_call` filtering (`rows_to_provider_messages`), and grounded `build_system_prompt()` separating persistent profile, temporary conversation, and active cart restrictions.
+  - `genie_orchestrator.py`: Lease-fenced multi-iteration tool loop (`max_tool_calls_per_turn = 12`, `tool_timeout_seconds = 10.0`, `ai_max_tool_iterations = 8`), conversation-scoped chat constraint recording, duplicate recovered-turn `add_to_cart` protection, and `SET LOCAL statement_timeout='10000'` / `lock_timeout='5000'` per tool DB session.
+- **`ai/`:** `provider.py` (`FallbackAIProvider`, error classification, telemetry), `gemini_provider.py` (`v1beta`, camelCase `functionDeclarations`, thought signatures, `HttpRetryOptions(attempts=1)`), `groq_provider.py` (`AsyncGroq(max_retries=0)`, incremental tool-call assembly), and `tool_registry.py` (`GENIE_ALLOWED_TOOLS`, `normalize_search_filters`, `compact_tool_payload`).
+- **`mcp/`:** `server.py` (8-tool async `FastMCP` server offloading sync DB work via `anyio.to_thread.run_sync` with `after_begin` PG timeout listener and shared `normalize_search_filters`), `auth.py` (`MCPAuthASGIMiddleware` offloading sync DB/JWKS verification via `anyio.to_thread.run_sync` + `current_mcp_user` ContextVar).
 - **`scripts/`:** `seed_dataset.py` (idempotent catalog ingestion) and `run_eval.py` (isolated evaluation harness supporting `--provider auto|gemini|groq`).
 - **`alembic/versions/`:** Ordered schema migrations `0001_initial_phase1` through `0007_enable_rls`.
 
@@ -59,11 +59,11 @@ flowchart LR
 
 ### Web / API Endpoints (`backend/app/api/`)
 - **Health:** `GET /health/live`, `GET /health/ready` (verifies `SELECT 1`, all `15` public tables, and `alembic_version == 0007_enable_rls`), `GET /health`.
-- **Auth & Profile:** `GET /api/auth/me`, `GET /api/profile`, `PUT /api/profile`.
+- **Auth, Profile & Restrictions:** `GET /api/auth/me`, `GET /api/profile`, `PUT /api/profile`, `GET /api/restrictions`, `POST /api/restrictions/promote`.
 - **Catalog:** `GET /api/restaurants`, `GET /api/dishes`, `GET /api/restaurants/{restaurant_id}/menu`.
-- **Cart:** `GET /api/cart`, `POST /api/cart/items`, `DELETE /api/cart`.
+- **Cart:** `GET /api/cart`, `POST /api/cart/items`, `DELETE /api/cart`, `DELETE /api/cart/restrictions`.
 - **Orders:** `POST /api/orders/preview`, `POST /api/orders/preview/{preview_session_id}/acknowledge`, `POST /api/orders/confirm`, `GET /api/orders`, `GET /api/orders/{order_id}`, `POST /api/orders/{order_id}/cancel`.
-- **Conversations:** `POST /api/conversations`, `GET /api/conversations`, `GET /api/conversations/{conversation_id}`, `DELETE /api/conversations/{conversation_id}`, `POST /api/conversations/{conversation_id}/messages` (SSE stream).
+- **Conversations:** `POST /api/conversations`, `GET /api/conversations`, `GET /api/conversations/{conversation_id}`, `DELETE /api/conversations/{conversation_id}`, `DELETE /api/conversations/{conversation_id}/restrictions`, `POST /api/conversations/{conversation_id}/messages` (SSE stream).
 - **Evaluation:** `POST /api/eval/token` (IP rate-limited atomic provisioning of an `is_eval=true` user + scoped `tg_` token).
 
 ### Web Genie vs. External MCP Tools

@@ -55,6 +55,7 @@ class RestaurantSearchQuery:
     city: Optional[str] = None
     cuisine: Optional[str] = None
     dish_query: Optional[str] = None
+    restaurant_query: Optional[str] = None
     min_price_paise: Optional[int] = None
     max_price_paise: Optional[int] = None
     diet: Optional[str] = None
@@ -287,6 +288,9 @@ def search_restaurants(
         r_stmt = r_stmt.where(func.lower(Restaurant.city) == effective_city.lower())
     if q.cuisine:
         r_stmt = r_stmt.where(func.lower(Restaurant.cuisine) == q.cuisine.strip().lower())
+    if q.restaurant_query and q.restaurant_query.strip():
+        r_pattern = f"%{_escape_like(q.restaurant_query.strip())}%"
+        r_stmt = r_stmt.where(Restaurant.name.ilike(r_pattern, escape="\\"))
     if q.min_rating is not None:
         r_stmt = r_stmt.where(Restaurant.rating >= q.min_rating)
     if q.price_band is not None:
@@ -581,9 +585,15 @@ def get_restaurant_menu(
     user_lat: Optional[float] = None,
     user_lng: Optional[float] = None,
     available_only: bool = True,
+    dish_query: Optional[str] = None,
+    veg_type: Optional[str] = None,
+    page: int = 1,
+    page_size: Optional[int] = None,
     now_utc: Optional[datetime] = None,
 ) -> MenuResponse:
     """Retrieve a restaurant's menu keyed strictly by dish_id with DEC-05 safety enforcement."""
+    if veg_type is not None and veg_type not in ("veg", "egg", "nonveg"):
+        raise ValueError(f"Unsupported veg_type filter: {veg_type!r}")
     r_row = db.execute(
         select(
             Restaurant.id,
@@ -613,6 +623,11 @@ def get_restaurant_menu(
     d_stmt = select(Dish).where(Dish.restaurant_id == r_row.id)
     if available_only:
         d_stmt = d_stmt.where(Dish.is_available.is_(True))
+    if dish_query and dish_query.strip():
+        d_pattern = f"%{_escape_like(dish_query.strip())}%"
+        d_stmt = d_stmt.where(Dish.name.ilike(d_pattern, escape="\\"))
+    if veg_type is not None:
+        d_stmt = d_stmt.where(Dish.veg_type == veg_type)
     d_stmt = d_stmt.order_by(Dish.rating.desc(), Dish.price_paise.asc(), Dish.id.asc())
 
     dishes = db.execute(d_stmt).scalars().all()
@@ -636,6 +651,16 @@ def get_restaurant_menu(
                 unverified_empty_count += 1
             continue
         eligible_items.append(item)
+
+    total_eligible = len(eligible_items)
+    pagination_meta: Optional[PaginationMeta] = None
+    returned_dishes = eligible_items
+    if page_size is not None:
+        norm_page = max(1, page)
+        norm_size = min(MAX_DISH_PAGE_SIZE, max(1, page_size))
+        start = (norm_page - 1) * norm_size
+        returned_dishes = eligible_items[start : start + norm_size]
+        pagination_meta = _pagination(norm_page, norm_size, total_eligible)
 
     min_prep = min((d.prep_minutes for d in dishes), default=15)
     eta = calculate_eta(min_prep, r_row.lat, r_row.lng, user_lat=user_lat, user_lng=user_lng)
@@ -664,7 +689,8 @@ def get_restaurant_menu(
         eta_minutes=eta.eta_minutes,
         eta_basis=eta.eta_basis,
         eta_assumptions=eta.assumptions,
-        dishes=eligible_items,
+        dishes=returned_dishes,
+        pagination=pagination_meta,
         applied_diet=ctx.diet,
         applied_allergens=ctx.allergens,
         unsupported_allergens=ctx.unsupported_allergens,
