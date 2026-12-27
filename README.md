@@ -77,7 +77,7 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for REST endpoints, database tables, 
 - **Backend:** Python `3.12.10` verified, FastAPI, SQLAlchemy, `psycopg` v3, Alembic (`0001_initial_phase1`–`0007_enable_rls`), `mcp` (`FastMCP` `1.x`), `google-genai`, `groq`, `PyJWT[crypto]`, `pytest`, `ruff`.
 - **Frontend:** Next.js `15` (App Router), React `19`, TypeScript, Tailwind CSS `v4`, `@supabase/ssr`, Vitest, Playwright.
 - **Database & Auth:** PostgreSQL (`17` locally via Docker for testing; Supabase PostgreSQL for hosted targets) with Row-Level Security enabled on all `15` public tables (`0007_enable_rls`), Supabase Auth JWTs (web), and opaque `tg_` bearer tokens (MCP/eval).
-- **AI Providers:** Google Gemini (`gemini-helium` primary) and Groq (`openai/gpt-oss-120b` fallback) with pre-output failover and `--provider groq` isolated evaluation mode.
+- **AI Providers:** Google Gemini (`gemini-3.1-flash-lite` primary) and Groq (`openai/gpt-oss-120b` fallback) with pre-output failover, per-provider cooldown circuit breaker, and `--provider groq` isolated evaluation mode.
 
 ## 6. Local Development Quickstart
 

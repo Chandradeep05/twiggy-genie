@@ -5,6 +5,14 @@ import {
   isCartResponse,
 } from "./cart-types";
 import {
+  type MenuQueryParams,
+  type MenuResponse,
+  type RestaurantDiscoveryResponse,
+  type RestaurantSearchParams,
+  isMenuResponse,
+  isRestaurantDiscoveryResponse,
+} from "./catalog-types";
+import {
   type ConversationDetailResponse,
   type ConversationListResponse,
   type ConversationResponse,
@@ -394,6 +402,90 @@ export class ApiClient {
       method: "DELETE",
       signal,
     });
+  }
+
+  searchRestaurants(
+    params: RestaurantSearchParams = {},
+    signal?: AbortSignal
+  ): Promise<RestaurantDiscoveryResponse> {
+    const qs = new URLSearchParams();
+    if (params.city) qs.set("city", params.city);
+    if (params.cuisine) qs.set("cuisine", params.cuisine);
+    if (params.dish_query) qs.set("dish_query", params.dish_query);
+    if (params.restaurant_query) qs.set("restaurant_query", params.restaurant_query);
+    if (params.min_price_paise !== undefined && params.min_price_paise !== null) {
+      qs.set("min_price_paise", String(params.min_price_paise));
+    }
+    if (
+      params.max_price_paise !== undefined &&
+      params.max_price_paise !== null &&
+      params.max_price_paise > 0
+    ) {
+      qs.set("max_price_paise", String(params.max_price_paise));
+    }
+    if (params.diet) qs.set("diet", params.diet);
+    for (const allergen of params.allergens ?? []) {
+      if (allergen) qs.append("allergens", allergen);
+    }
+    if (params.min_rating !== undefined && params.min_rating !== null) {
+      qs.set("min_rating", String(params.min_rating));
+    }
+    if (params.max_eta_minutes !== undefined && params.max_eta_minutes !== null) {
+      qs.set("max_eta_minutes", String(params.max_eta_minutes));
+    }
+    if (params.spice_level_min !== undefined && params.spice_level_min !== null) {
+      qs.set("spice_level_min", String(params.spice_level_min));
+    }
+    if (params.spice_level_max !== undefined && params.spice_level_max !== null) {
+      qs.set("spice_level_max", String(params.spice_level_max));
+    }
+    if (params.price_band !== undefined && params.price_band !== null) {
+      qs.set("price_band", String(params.price_band));
+    }
+    if (params.open_only !== undefined) {
+      qs.set("open_only", String(params.open_only));
+    }
+    if (params.conversation_id) qs.set("conversation_id", params.conversation_id);
+    if (params.page !== undefined) qs.set("page", String(params.page));
+    if (params.page_size !== undefined) qs.set("page_size", String(params.page_size));
+    const query = qs.toString();
+    return this.request<RestaurantDiscoveryResponse>(
+      `/api/restaurants${query ? `?${query}` : ""}`,
+      {
+        method: "GET",
+        signal,
+        validate: isRestaurantDiscoveryResponse,
+      }
+    );
+  }
+
+  getRestaurantMenu(
+    restaurantId: string,
+    params: MenuQueryParams = {},
+    signal?: AbortSignal
+  ): Promise<MenuResponse> {
+    const qs = new URLSearchParams();
+    if (params.diet) qs.set("diet", params.diet);
+    for (const allergen of params.allergens ?? []) {
+      if (allergen) qs.append("allergens", allergen);
+    }
+    if (params.dish_query) qs.set("dish_query", params.dish_query);
+    if (params.veg_type) qs.set("veg_type", params.veg_type);
+    if (params.available_only !== undefined) {
+      qs.set("available_only", String(params.available_only));
+    }
+    if (params.conversation_id) qs.set("conversation_id", params.conversation_id);
+    if (params.page !== undefined) qs.set("page", String(params.page));
+    if (params.page_size !== undefined) qs.set("page_size", String(params.page_size));
+    const query = qs.toString();
+    return this.request<MenuResponse>(
+      `/api/restaurants/${encodeURIComponent(restaurantId)}/menu${query ? `?${query}` : ""}`,
+      {
+        method: "GET",
+        signal,
+        validate: isMenuResponse,
+      }
+    );
   }
 
   /**

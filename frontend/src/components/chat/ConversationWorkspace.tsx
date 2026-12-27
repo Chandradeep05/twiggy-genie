@@ -22,7 +22,9 @@ import {
   getToolDisplayLabel,
   type ConversationResponse,
   type DisplayTurn,
+  type ToolActivityItem,
 } from "@/lib/api/chat-types";
+import type { DietType } from "@/lib/api/types";
 import { ApiError } from "@/lib/api/errors";
 import { consumeSseStream } from "@/lib/api/sse";
 import { applySseEventToTurn, buildTurnsFromMessages, generateClientTurnId } from "@/lib/api/turns";
@@ -86,11 +88,16 @@ export function ConversationWorkspace({
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
   const [isClearingRestrictions, setIsClearingRestrictions] = useState(false);
+  const [paginatingToolId, setPaginatingToolId] = useState<string | null>(null);
+  const [pageErrorByTool, setPageErrorByTool] = useState<Record<string, string>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
+  const paginateAbortRef = useRef<AbortController | null>(null);
   const currentUserIdRef = useRef<string | null>(user?.id ?? null);
-  const activeConversationIdRef = useRef<string | null>(activeConversation?.id ?? null);
+  const activeConversationIdRef = useRef<string | null>(
+    activeConversation?.id ?? initialConversationId ?? null
+  );
   const prevUserIdRef = useRef<string | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const mobileDrawerRef = useRef<HTMLElement | null>(null);
@@ -98,7 +105,7 @@ export function ConversationWorkspace({
   useDialogFocusTrap(mobileMenuOpen, mobileDrawerRef, () => setMobileMenuOpen(false));
 
   currentUserIdRef.current = user?.id ?? null;
-  activeConversationIdRef.current = activeConversation?.id ?? null;
+  activeConversationIdRef.current = activeConversation?.id ?? initialConversationId ?? null;
 
   useEffect(() => {
     setActiveConversationId?.(activeConversation?.id ?? initialConversationId ?? null);
@@ -115,6 +122,8 @@ export function ConversationWorkspace({
       abortRef.current = null;
       listAbortRef.current?.abort();
       listAbortRef.current = null;
+      paginateAbortRef.current?.abort();
+      paginateAbortRef.current = null;
       activeConversationIdRef.current = null;
       setConversations([]);
       setActiveConversation(null);
@@ -126,6 +135,8 @@ export function ConversationWorkspace({
       setConversationError(null);
       setListError(null);
       setDeleteConfirmId(null);
+      setPaginatingToolId(null);
+      setPageErrorByTool({});
       prevUserIdRef.current = currentUserId;
     }
   }, [user?.id]);
@@ -169,8 +180,18 @@ export function ConversationWorkspace({
 
   const openConversation = useCallback(
     async (conversationId: string, signal?: AbortSignal) => {
-      if (activeConversationIdRef.current && activeConversationIdRef.current !== conversationId) {
+      if (activeConversationIdRef.current !== conversationId) {
+        abortRef.current?.abort();
+        abortRef.current = null;
+        paginateAbortRef.current?.abort();
+        paginateAbortRef.current = null;
         setActiveConversation(null);
+        setTurns([]);
+        setIsStreaming(false);
+        setStatusAnnouncement("");
+        setPendingRetry(null);
+        setPaginatingToolId(null);
+        setPageErrorByTool({});
         activeConversationIdRef.current = conversationId;
       }
       setIsLoadingConversation(true);
@@ -183,6 +204,9 @@ export function ConversationWorkspace({
       } catch (err) {
         if (signal?.aborted) return;
         if (err instanceof ApiError && err.code === "REQUEST_ABORTED") return;
+        setActiveConversation(null);
+        setTurns([]);
+        setPendingRetry(null);
         setConversationError(
           err instanceof Error ? err.message : "Could not open this conversation."
         );
@@ -208,6 +232,7 @@ export function ConversationWorkspace({
     return () => {
       abortRef.current?.abort();
       listAbortRef.current?.abort();
+      paginateAbortRef.current?.abort();
     };
   }, []);
 
@@ -237,6 +262,7 @@ export function ConversationWorkspace({
       setConversations((prev) => prev.filter((c) => c.id !== conversationId));
       setDeleteConfirmId(null);
       if (activeConversation?.id === conversationId) {
+        abortRef.current?.abort();
         setActiveConversation(null);
         setTurns([]);
         setPendingRetry(null);
@@ -337,8 +363,12 @@ export function ConversationWorkspace({
     let sawTerminal = false;
     let hadError = false;
 
+    const isStillTargetConversation = () =>
+      currentUserIdRef.current === requestUserId &&
+      (!targetConversationId || activeConversationIdRef.current === targetConversationId);
+
     const updateActiveTurn = (updater: (t: DisplayTurn) => DisplayTurn) => {
-      if (currentUserIdRef.current !== requestUserId) return;
+      if (!isStillTargetConversation()) return;
       setTurns((prev) =>
         prev.map((t) =>
           t.clientTurnId === options.clientTurnId || t.turnId === tempTurnId ? updater(t) : t
@@ -364,7 +394,7 @@ export function ConversationWorkspace({
       await consumeSseStream(response.body, {
         signal: controller.signal,
         onEvent: (ev) => {
-          if (currentUserIdRef.current !== requestUserId) return;
+          if (!isStillTargetConversation()) return;
           if (ev.event === "tool_call_started") {
             setStatusAnnouncement(
               `Running step: ${getToolDisplayLabel(ev.data.tool_name, "running")}.`
@@ -388,6 +418,7 @@ export function ConversationWorkspace({
             hadError = true;
             setStatusAnnouncement("");
             if (ev.data.retryable) {
+              setDraft((cur) => (cur.trim() ? cur : trimmed));
               setPendingRetry({
                 conversationId: targetConversationId!,
                 content: trimmed,
@@ -402,7 +433,7 @@ export function ConversationWorkspace({
         },
       });
 
-      if (currentUserIdRef.current !== requestUserId) return;
+      if (!isStillTargetConversation()) return;
 
       if (!sawTerminal && !controller.signal.aborted) {
         hadError = true;
@@ -438,7 +469,7 @@ export function ConversationWorkspace({
         }
       }
     } catch (err) {
-      if (currentUserIdRef.current !== requestUserId) return;
+      if (!isStillTargetConversation()) return;
       if (err instanceof ApiError && err.code === "REQUEST_ABORTED") {
         setStatusAnnouncement("");
         updateActiveTurn((t) => ({
@@ -487,7 +518,7 @@ export function ConversationWorkspace({
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
-      if (currentUserIdRef.current === requestUserId) {
+      if (isStillTargetConversation()) {
         setIsStreaming(false);
       }
     }
@@ -504,6 +535,114 @@ export function ConversationWorkspace({
   function handleRetry() {
     if (!pendingRetry) return;
     void sendTurn(pendingRetry);
+  }
+
+  async function handlePaginateTool(tool: ToolActivityItem, targetPage: number) {
+    const requestUserId = currentUserIdRef.current;
+    const convId = activeConversation?.id ?? initialConversationId ?? null;
+    if (!requestUserId || targetPage < 1 || paginatingToolId) return;
+
+    paginateAbortRef.current?.abort();
+    const controller = new AbortController();
+    paginateAbortRef.current = controller;
+
+    setPaginatingToolId(tool.toolCallId);
+    setPageErrorByTool((prev) => {
+      const next = { ...prev };
+      delete next[tool.toolCallId];
+      return next;
+    });
+
+    const isSamePaginationContext = () =>
+      !controller.signal.aborted &&
+      currentUserIdRef.current === requestUserId &&
+      activeConversationIdRef.current === convId;
+
+    const args = (tool.argumentsSummary ?? {}) as Record<string, unknown>;
+    try {
+      let nextData: Record<string, unknown> | null = null;
+      if (tool.toolName === "search_restaurants") {
+        const res = await apiClient.searchRestaurants(
+          {
+            city: typeof args.city === "string" ? args.city : undefined,
+            cuisine: typeof args.cuisine === "string" ? args.cuisine : undefined,
+            dish_query: typeof args.dish_query === "string" ? args.dish_query : undefined,
+            restaurant_query:
+              typeof args.restaurant_query === "string" ? args.restaurant_query : undefined,
+            min_price_paise:
+              typeof args.min_price_paise === "number" ? args.min_price_paise : undefined,
+            max_price_paise:
+              typeof args.max_price_paise === "number" ? args.max_price_paise : undefined,
+            diet: typeof args.diet === "string" ? (args.diet as DietType) : undefined,
+            allergens: Array.isArray(args.allergens)
+              ? args.allergens.filter((a): a is string => typeof a === "string")
+              : undefined,
+            min_rating: typeof args.min_rating === "number" ? args.min_rating : undefined,
+            max_eta_minutes:
+              typeof args.max_eta_minutes === "number" ? args.max_eta_minutes : undefined,
+            spice_level_min:
+              typeof args.spice_level_min === "number" ? args.spice_level_min : undefined,
+            spice_level_max:
+              typeof args.spice_level_max === "number" ? args.spice_level_max : undefined,
+            price_band: typeof args.price_band === "number" ? args.price_band : undefined,
+            open_only: typeof args.open_only === "boolean" ? args.open_only : undefined,
+            conversation_id: convId,
+            page: targetPage,
+            page_size: typeof args.page_size === "number" ? args.page_size : 10,
+          },
+          controller.signal
+        );
+        nextData = res as unknown as Record<string, unknown>;
+      } else if (tool.toolName === "get_menu" && typeof args.restaurant_id === "string") {
+        const res = await apiClient.getRestaurantMenu(
+          args.restaurant_id,
+          {
+            dish_query: typeof args.dish_query === "string" ? args.dish_query : undefined,
+            veg_type:
+              args.veg_type === "veg" || args.veg_type === "egg" || args.veg_type === "nonveg"
+                ? args.veg_type
+                : undefined,
+            diet: typeof args.diet === "string" ? (args.diet as DietType) : undefined,
+            allergens: Array.isArray(args.allergens)
+              ? args.allergens.filter((a): a is string => typeof a === "string")
+              : undefined,
+            available_only:
+              typeof args.available_only === "boolean" ? args.available_only : undefined,
+            conversation_id: convId,
+            page: targetPage,
+            page_size: typeof args.page_size === "number" ? args.page_size : 12,
+          },
+          controller.signal
+        );
+        nextData = res as unknown as Record<string, unknown>;
+      }
+
+      if (!nextData || !isSamePaginationContext()) return;
+      setTurns((prev) =>
+        prev.map((turn) => ({
+          ...turn,
+          tools: turn.tools.map((t) =>
+            t.toolCallId === tool.toolCallId
+              ? { ...t, resultData: nextData!, paginatedViaRest: true }
+              : t
+          ),
+        }))
+      );
+    } catch (err) {
+      if (!isSamePaginationContext()) return;
+      setPageErrorByTool((prev) => ({
+        ...prev,
+        [tool.toolCallId]:
+          err instanceof Error ? err.message : "Could not load the requested page.",
+      }));
+    } finally {
+      if (paginateAbortRef.current === controller) {
+        paginateAbortRef.current = null;
+      }
+      if (isSamePaginationContext()) {
+        setPaginatingToolId(null);
+      }
+    }
   }
 
   if (authLoading || !user) {
@@ -824,7 +963,14 @@ export function ConversationWorkspace({
                       <Sparkles className="h-4 w-4" aria-hidden="true" />
                     </span>
                     <div className="min-w-0 flex-1 space-y-2">
-                      <ToolActivityStrip tools={turn.tools} />
+                      <ToolActivityStrip
+                        tools={turn.tools}
+                        onPaginateTool={(tool, targetPage) =>
+                          void handlePaginateTool(tool, targetPage)
+                        }
+                        paginatingToolId={paginatingToolId}
+                        pageErrorByTool={pageErrorByTool}
+                      />
 
                       {turn.assistantContent ? (
                         <p className="whitespace-pre-wrap text-sm leading-relaxed text-ink">

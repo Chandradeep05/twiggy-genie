@@ -302,8 +302,8 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
             : controller.signal
         ),
         apiClient.getProfile(controller.signal).catch((err) => {
-          if (isProfileNotFoundError(err)) return null;
-          return null;
+          if (isProfileNotFoundError(err)) return { kind: "not_found" as const };
+          return { kind: "error" as const };
         }),
       ]);
 
@@ -315,16 +315,23 @@ export function OrderPreviewProvider({ children }: { children: React.ReactNode }
         return;
       }
       latestAppliedSeqRef.current = seq;
-      dispatch({
-        type: "PREVIEW_LOADED",
-        preview,
-        conversationId: targetConversationId ?? null,
-        deliverySummary: profileResult
+      const deliverySummary =
+        profileResult && !("kind" in profileResult)
           ? {
               delivery_address: profileResult.delivery_address,
               city: profileResult.city,
             }
-          : { delivery_address: null, city: null },
+          : preview.delivery_address !== undefined || preview.delivery_city !== undefined
+            ? {
+                delivery_address: preview.delivery_address ?? null,
+                city: preview.delivery_city ?? null,
+              }
+            : { delivery_address: null, city: null };
+      dispatch({
+        type: "PREVIEW_LOADED",
+        preview,
+        conversationId: targetConversationId ?? null,
+        deliverySummary,
       });
     } catch (err) {
       if (

@@ -29,7 +29,6 @@ from app.services.cart_service import (
     record_conversation_safety_constraints,
     view_cart,
 )
-from app.services.safety_service import merge_allergens, merge_strictest_diet
 from app.services.catalog_service import (
     CatalogNotFoundError,
     RestaurantSearchQuery,
@@ -46,6 +45,7 @@ from app.services.order_service import (
 from app.services.order_service import cancel_order as order_cancel_order
 from app.services.order_service import preview_order as order_preview_order
 from app.services.profile_service import get_profile_for_user
+from app.services.safety_service import merge_allergens, merge_strictest_diet
 
 logger = logging.getLogger("twiggy.genie.tools")
 
@@ -255,7 +255,10 @@ GENIE_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
     ),
     ToolSchema(
         name="add_to_cart",
-        description="Add, update, or remove (mode='set', quantity=0) a dish in the cart by dish_id.",
+        description=(
+            "Add, update, or remove (mode='set', quantity=0) a dish in the cart by dish_id. "
+            "Use quantity >= 1 when mode='add'."
+        ),
         parameters=_schema_for(_AddToCartArgs),
     ),
     ToolSchema(
@@ -270,7 +273,7 @@ GENIE_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
             "if required_acknowledgements is non-empty, instruct the user to complete "
             "acknowledgements and confirm via the Review & Confirm Order UI."
         ),
-        parameters=_schema_for(_EmptyArgs),
+        parameters=_schema_for(_PreviewOrderArgs),
     ),
     ToolSchema(
         name="track_order",
@@ -347,20 +350,32 @@ def compact_tool_payload(
     for key in ("dishes", "items"):
         val = compacted.get(key)
         if isinstance(val, list) and len(val) > max_list_items:
+            compacted[f"{key}_total_available"] = len(val)
             compacted[key] = val[:max_list_items]
             compacted[f"{key}_truncated"] = True
-            compacted[f"{key}_total_available"] = len(val)
 
     encoded2 = json.dumps(compacted)
     if len(encoded2.encode("utf-8")) <= max_bytes:
+        if any(compacted.get(f"{k}_truncated") for k in ("dishes", "items")):
+            compacted["pagination_note"] = (
+                "Some items on this page were omitted for size; pass smaller page_size "
+                "or narrow filters (e.g., restaurant_query, cuisine, dish_query) to inspect all items."
+            )
         return compacted
 
     # Hard fallback trim if items themselves are unusually large
     for key in ("dishes", "items"):
         val = compacted.get(key)
         if isinstance(val, list) and len(val) > 5:
+            if f"{key}_total_available" not in compacted:
+                compacted[f"{key}_total_available"] = len(val)
             compacted[key] = val[:5]
             compacted[f"{key}_truncated"] = True
+    if any(compacted.get(f"{k}_truncated") for k in ("dishes", "items")):
+        compacted["pagination_note"] = (
+            "Some items on this page were omitted for size; pass smaller page_size "
+            "or narrow filters (e.g., restaurant_query, cuisine, dish_query) to inspect all items."
+        )
     return compacted
 
 

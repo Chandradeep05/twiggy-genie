@@ -61,7 +61,11 @@ class GroqProvider:
 
     def _get_client(self) -> Any:
         if self._client is None:
-            self._client = AsyncGroq(api_key=self._api_key, max_retries=0)
+            self._client = AsyncGroq(
+                api_key=self._api_key,
+                max_retries=0,
+                timeout=float(self._timeout),
+            )
         return self._client
 
     @staticmethod

@@ -11,9 +11,10 @@ const getOrderMock = vi.fn();
 const cancelOrderMock = vi.fn();
 const stableApiClient = { getOrder: getOrderMock, cancelOrder: cancelOrderMock };
 let currentUser: { id: string; email: string } | null = { id: "u1", email: "u1@example.com" };
+let currentOrderId = "33333333-3333-4333-8333-333333333333";
 
 vi.mock("next/navigation", () => ({
-  useParams: () => ({ orderId: "33333333-3333-4333-8333-333333333333" }),
+  useParams: () => ({ orderId: currentOrderId }),
   useRouter: () => ({ replace: replaceMock }),
 }));
 
@@ -69,6 +70,7 @@ describe("OrderDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     currentUser = { id: "u1", email: "u1@example.com" };
+    currentOrderId = "33333333-3333-4333-8333-333333333333";
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       get: () => "visible",
@@ -254,5 +256,56 @@ describe("OrderDetailPage", () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
     expect(getOrderMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears stale order display on orderId transition and ignores late previous-order responses", async () => {
+    const order2Id = "55555555-5555-4555-8555-555555555555";
+    let resolveStaleOrder1Refresh!: (value: OrderResponse) => void;
+    let resolveOrder2!: (value: OrderResponse) => void;
+
+    getOrderMock
+      .mockResolvedValueOnce(makeOrder("PLACED", true))
+      .mockImplementationOnce(
+        () =>
+          new Promise<OrderResponse>((resolve) => {
+            resolveStaleOrder1Refresh = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<OrderResponse>((resolve) => {
+            resolveOrder2 = resolve;
+          })
+      );
+
+    const { rerender } = render(<OrderDetailPage />);
+    expect(await screen.findByText(/TG-20261226-ABCD1234/)).toBeInTheDocument();
+
+    // Start an in-flight refresh on order1 before navigating to order2.
+    fireEvent.click(screen.getByRole("button", { name: /Refresh status/i }));
+
+    currentOrderId = order2Id;
+    rerender(<OrderDetailPage />);
+    expect(screen.queryByText(/TG-20261226-ABCD1234/)).not.toBeInTheDocument();
+
+    // Late resolution for order1 arrives while viewing order2 -> must be ignored.
+    await act(async () => {
+      resolveStaleOrder1Refresh({
+        ...makeOrder("ACCEPTED", false),
+        order_number: "TG-20261226-STALE111",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/TG-20261226-STALE111/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveOrder2({
+        ...makeOrder("ACCEPTED", false),
+        id: order2Id,
+        order_number: "TG-20261226-NEW99999",
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/TG-20261226-NEW99999/)).toBeInTheDocument();
   });
 });

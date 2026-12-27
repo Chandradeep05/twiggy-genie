@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LogOut, Sparkles } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
+import { useOptionalCart } from "@/contexts/CartContext";
 import { ApiError, isProfileNotFoundError } from "@/lib/api/errors";
 import {
   DIET_OPTIONS,
@@ -25,6 +26,8 @@ function splitCustomAllergens(raw: string): string[] {
 export default function ProfilePage() {
   const router = useRouter();
   const { user, isLoading: authLoading, apiClient, signOut } = useAuth();
+  const optionalCart = useOptionalCart();
+  const prevUserIdRef = useRef<string | null>(null);
 
   const [isLoadingProfile, setIsLoadingProfile] = useState(true);
   const [isOnboarding, setIsOnboarding] = useState(false);
@@ -44,6 +47,27 @@ export default function ProfilePage() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    const nextUserId = user?.id ?? null;
+    if (prevUserIdRef.current !== nextUserId) {
+      prevUserIdRef.current = nextUserId;
+      setIsOnboarding(false);
+      setLoadError(null);
+      setDiet("veg");
+      setSelectedAllergens([]);
+      setCustomAllergens("");
+      setUnsupportedAllergens([]);
+      setCity("");
+      setDeliveryAddress("");
+      setLat(null);
+      setLng(null);
+      setBudgetRupees("");
+      setBudgetError(undefined);
+      setSaveError(null);
+      setSaveSuccess(null);
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -127,9 +151,14 @@ export default function ProfilePage() {
     try {
       const updated = await apiClient.updateProfile(payload);
       setIsOnboarding(false);
+      setDiet(updated.diet);
       setLat(updated.lat);
       setLng(updated.lng);
       setUnsupportedAllergens(updated.unsupported_allergens);
+      setBudgetRupees(
+        updated.default_budget_paise !== null ? String(updated.default_budget_paise / 100) : ""
+      );
+      void optionalCart?.refreshCart();
       setSaveSuccess("Preferences saved successfully.");
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "Failed to save profile.");

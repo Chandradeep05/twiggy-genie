@@ -138,6 +138,7 @@ export interface ToolActivityItem {
   errorMessage?: string;
   argumentsSummary?: Record<string, unknown>;
   resultData?: Record<string, unknown>;
+  paginatedViaRest?: boolean;
 }
 
 export interface DisplayTurn {

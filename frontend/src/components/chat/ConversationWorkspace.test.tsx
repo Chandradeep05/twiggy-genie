@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { ApiError } from "@/lib/api/errors";
@@ -13,6 +13,8 @@ const createConversationMock = vi.fn();
 const getConversationMock = vi.fn();
 const deleteConversationMock = vi.fn();
 const openConversationStreamMock = vi.fn();
+const searchRestaurantsMock = vi.fn();
+const getRestaurantMenuMock = vi.fn();
 const handleSseCartUpdatedMock = vi.fn();
 const openPreviewMock = vi.fn();
 const confirmOrderSpy = vi.fn();
@@ -23,6 +25,8 @@ const stableApiClient = {
   getConversation: getConversationMock,
   deleteConversation: deleteConversationMock,
   openConversationStream: openConversationStreamMock,
+  searchRestaurants: searchRestaurantsMock,
+  getRestaurantMenu: getRestaurantMenuMock,
 };
 
 let currentUser: { id: string; email: string } | null = { id: "u1", email: "u1@example.com" };
@@ -481,5 +485,251 @@ describe("ConversationWorkspace", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Conversations navigation" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(openMenu);
+  });
+
+  it("loads page 2 deterministically via REST without losing active filters or relying on LLM", async () => {
+    getConversationMock.mockResolvedValue({
+      conversation: {
+        id: "conv-page2",
+        title: "Pagination",
+        active_turn_id: null,
+        created_at: "2026-12-26T00:00:00Z",
+        updated_at: "2026-12-26T00:00:00Z",
+      },
+      messages: [
+        {
+          id: "u1",
+          turn_id: "t1",
+          seq: 1,
+          role: "user",
+          content: "Show veg food",
+          tool_name: null,
+          tool_call_id: null,
+          tool_payload: null,
+          is_error: false,
+          provider: null,
+          model: null,
+          created_at: "2026-12-26T00:00:00Z",
+        },
+        {
+          id: "tc1",
+          turn_id: "t1",
+          seq: 2,
+          role: "tool_call",
+          content: null,
+          tool_name: "search_restaurants",
+          tool_call_id: "call_sr_1",
+          tool_payload: { city: "Bengaluru", diet: "veg", page: 1, page_size: 10 },
+          is_error: false,
+          provider: "groq",
+          model: "openai/gpt-oss-120b",
+          created_at: "2026-12-26T00:00:00Z",
+        },
+        {
+          id: "tr1",
+          turn_id: "t1",
+          seq: 3,
+          role: "tool_result",
+          content: null,
+          tool_name: "search_restaurants",
+          tool_call_id: "call_sr_1",
+          tool_payload: {
+            items: [{ id: "R001", name: "Page 1 Kitchen", cuisine: "South Indian", eta_minutes: 25 }],
+            pagination: { page: 1, page_size: 10, total: 15, total_pages: 2 },
+          },
+          is_error: false,
+          provider: null,
+          model: null,
+          created_at: "2026-12-26T00:00:00Z",
+        },
+        {
+          id: "a1",
+          turn_id: "t1",
+          seq: 4,
+          role: "assistant",
+          content: "Here is page 1.",
+          tool_name: null,
+          tool_call_id: null,
+          tool_payload: null,
+          is_error: false,
+          provider: "groq",
+          model: "openai/gpt-oss-120b",
+          created_at: "2026-12-26T00:00:00Z",
+        },
+      ],
+      cart: { version: 0, items: [] },
+    });
+    searchRestaurantsMock.mockResolvedValueOnce({
+      items: [{ id: "R011", name: "Page 2 Kitchen", cuisine: "North Indian", eta_minutes: 30 }],
+      pagination: { page: 2, page_size: 10, total: 15, total_pages: 2 },
+      applied_diet: "veg",
+      applied_allergens: [],
+    });
+
+    render(<ConversationWorkspace initialConversationId="conv-page2" />);
+    expect(await screen.findByTestId("tool-pagination-call_sr_1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await waitFor(() =>
+      expect(searchRestaurantsMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          city: "Bengaluru",
+          diet: "veg",
+          conversation_id: "conv-page2",
+          page: 2,
+          page_size: 10,
+        }),
+        expect.any(AbortSignal)
+      )
+    );
+    expect(await screen.findByText(/Page 2 Kitchen/i)).toBeInTheDocument();
+  });
+
+  it("restores draft on retryable SSE error and clears stale state when switching to a failing conversation", async () => {
+    getConversationMock
+      .mockResolvedValueOnce({
+        conversation: {
+          id: "conv-good",
+          title: "Good",
+          active_turn_id: null,
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T00:00:00Z",
+        },
+        messages: [
+          {
+            id: "u1",
+            turn_id: "t1",
+            seq: 1,
+            role: "user",
+            content: "Old thread prompt",
+            tool_name: null,
+            tool_call_id: null,
+            tool_payload: null,
+            is_error: false,
+            provider: null,
+            model: null,
+            created_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+        cart: { version: 0, items: [] },
+      })
+      .mockResolvedValueOnce({
+        conversation: {
+          id: "conv-good",
+          title: "Good",
+          active_turn_id: null,
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T00:00:00Z",
+        },
+        messages: [
+          {
+            id: "u1",
+            turn_id: "t1",
+            seq: 1,
+            role: "user",
+            content: "Old thread prompt",
+            tool_name: null,
+            tool_call_id: null,
+            tool_payload: null,
+            is_error: false,
+            provider: null,
+            model: null,
+            created_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+        cart: { version: 0, items: [] },
+      })
+      .mockRejectedValueOnce(
+        new ApiError({ status: 404, code: "CONVERSATION_NOT_FOUND", message: "Conversation missing." })
+      );
+    openConversationStreamMock.mockResolvedValueOnce(
+      sseResponse(
+        'id: t2:1\nevent: message_started\ndata: {"conversation_id":"conv-good","turn_id":"t2","user_message_id":"u2","seq":2}\n\n' +
+          'id: t2:2\nevent: error\ndata: {"code":"PROVIDER_RATE_LIMITED","message":"Service busy; please retry.","retryable":true}\n\n'
+      )
+    );
+
+    const { rerender } = render(<ConversationWorkspace initialConversationId="conv-good" />);
+    const textarea = (await screen.findByLabelText("Message Twiggy Genie")) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Add Dal Makhani" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(await screen.findByText("Service busy; please retry.")).toBeInTheDocument();
+    expect(textarea.value).toBe("Add Dal Makhani");
+
+    rerender(<ConversationWorkspace initialConversationId="conv-missing" />);
+    expect(await screen.findByText("Conversation missing.")).toBeInTheDocument();
+    expect(screen.queryByText("Old thread prompt")).not.toBeInTheDocument();
+  });
+
+  it("aborts in-flight stream and resets streaming state when switching conversations", async () => {
+    let streamSignal: AbortSignal | undefined;
+    let rejectStream!: (err: unknown) => void;
+    getConversationMock
+      .mockResolvedValueOnce({
+        conversation: {
+          id: "conv-1",
+          title: "First",
+          active_turn_id: null,
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T00:00:00Z",
+        },
+        messages: [],
+        cart: { version: 0, items: [] },
+      })
+      .mockResolvedValueOnce({
+        conversation: {
+          id: "conv-2",
+          title: "Second",
+          active_turn_id: null,
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T00:00:00Z",
+        },
+        messages: [
+          {
+            id: "m2",
+            turn_id: "t2",
+            seq: 1,
+            role: "assistant",
+            content: "Welcome to Second thread.",
+            tool_name: null,
+            tool_call_id: null,
+            tool_payload: null,
+            is_error: false,
+            provider: null,
+            model: null,
+            created_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+        cart: { version: 0, items: [] },
+      });
+
+    openConversationStreamMock.mockImplementationOnce(
+      (_id: string, _body: unknown, signal?: AbortSignal) => {
+        streamSignal = signal;
+        return new Promise((_resolve, reject) => {
+          rejectStream = reject;
+        });
+      }
+    );
+
+    const { rerender } = render(<ConversationWorkspace initialConversationId="conv-1" />);
+    const textarea = (await screen.findByLabelText("Message Twiggy Genie")) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Slow turn on conv 1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(await screen.findByRole("button", { name: "Stop generating" })).toBeInTheDocument();
+
+    rerender(<ConversationWorkspace initialConversationId="conv-2" />);
+    expect(streamSignal?.aborted).toBe(true);
+    expect(await screen.findByText("Welcome to Second thread.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop generating" })).not.toBeInTheDocument();
+
+    // Even if the old stream settles with a late error after switching, draft/state in conv-2 stays clean.
+    await act(async () => {
+      rejectStream(new ApiError({ status: 500, code: "NETWORK_ERROR", message: "Old stream failed" }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Slow turn on conv 1")).not.toBeInTheDocument();
+    expect(textarea.value).toBe("");
   });
 });

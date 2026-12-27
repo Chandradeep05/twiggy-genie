@@ -33,6 +33,7 @@ export default function OrderDetailPage() {
   const [isCancelling, setIsCancelling] = useState(false);
 
   const currentUserIdRef = useRef<string | null>(user?.id ?? null);
+  const activeOrderIdRef = useRef<string>(orderId);
   const prevUserIdRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
   const latestAppliedSeqRef = useRef(0);
@@ -41,6 +42,7 @@ export default function OrderDetailPage() {
   const pollInFlightRef = useRef(false);
 
   currentUserIdRef.current = user?.id ?? null;
+  activeOrderIdRef.current = orderId;
 
   useEffect(() => {
     const nextUserId = user?.id ?? null;
@@ -79,6 +81,7 @@ export default function OrderDetailPage() {
 
       const controller = new AbortController();
       fetchAbortRef.current = controller;
+      const targetOrderId = orderId;
       const seq = ++requestSeqRef.current;
 
       if (!isBackgroundPoll) {
@@ -87,10 +90,12 @@ export default function OrderDetailPage() {
       }
 
       try {
-        const res = await apiClient.getOrder(orderId, controller.signal);
+        const res = await apiClient.getOrder(targetOrderId, controller.signal);
         if (
           controller.signal.aborted ||
           currentUserIdRef.current !== requestUserId ||
+          activeOrderIdRef.current !== targetOrderId ||
+          res.id !== targetOrderId ||
           seq < latestAppliedSeqRef.current
         ) {
           return;
@@ -102,6 +107,7 @@ export default function OrderDetailPage() {
         if (
           controller.signal.aborted ||
           currentUserIdRef.current !== requestUserId ||
+          activeOrderIdRef.current !== targetOrderId ||
           seq < latestAppliedSeqRef.current
         ) {
           return;
@@ -116,7 +122,10 @@ export default function OrderDetailPage() {
         }
         if (isBackgroundPoll) {
           pollInFlightRef.current = false;
-        } else if (currentUserIdRef.current === requestUserId) {
+        } else if (
+          currentUserIdRef.current === requestUserId &&
+          activeOrderIdRef.current === targetOrderId
+        ) {
           setIsLoading(false);
           setIsRefreshing(false);
         }
@@ -127,13 +136,22 @@ export default function OrderDetailPage() {
 
   useEffect(() => {
     if (authLoading || !user || !orderId) return;
+    cancelAbortRef.current?.abort();
+    cancelAbortRef.current = null;
+    setOrder(null);
+    setLoadError(null);
+    setActionError(null);
+    setConfirmingCancel(false);
+    setIsCancelling(false);
     setIsLoading(true);
     void fetchOrder(false);
   }, [authLoading, user, orderId, fetchOrder]);
 
   // Visibility-aware 10s polling while order is non-terminal.
+  const orderKey = order?.id ?? null;
+  const orderStatus = order?.status ?? null;
   useEffect(() => {
-    if (authLoading || !user || !order || isTerminalOrderStatus(order.status)) {
+    if (authLoading || !user || !orderKey || !orderStatus || isTerminalOrderStatus(orderStatus)) {
       return;
     }
 
@@ -155,7 +173,7 @@ export default function OrderDetailPage() {
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [authLoading, user, order, fetchOrder]);
+  }, [authLoading, user, orderKey, orderStatus, fetchOrder]);
 
   useEffect(() => {
     return () => {
@@ -183,7 +201,8 @@ export default function OrderDetailPage() {
       if (
         controller.signal.aborted ||
         currentUserIdRef.current !== requestUserId ||
-        seq < latestAppliedSeqRef.current
+        seq < latestAppliedSeqRef.current ||
+        updated.id !== orderId
       ) {
         return;
       }

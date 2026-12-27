@@ -8,11 +8,13 @@ import { ApiError } from "@/lib/api/errors";
 const getCartMock = vi.fn();
 const mutateCartItemMock = vi.fn();
 const clearCartMock = vi.fn();
+const clearCartRestrictionsMock = vi.fn();
 
 const stableApiClient = {
   getCart: getCartMock,
   mutateCartItem: mutateCartItemMock,
   clearCart: clearCartMock,
+  clearCartRestrictions: clearCartRestrictionsMock,
 };
 
 let currentUser: { id: string; email: string } | null = { id: "u1", email: "u1@example.com" };
@@ -303,5 +305,34 @@ describe("CartContext", () => {
     rerender({ convId: "conv-2" });
     expect(result.current.state.cart?.version).toBe(4);
     expect(getCartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("drains queued trailing refresh after clearCartRestrictions completes", async () => {
+    let resolveClear!: (value: CartResponse) => void;
+    getCartMock
+      .mockResolvedValueOnce(makeCart(1, 20000))
+      .mockResolvedValueOnce(makeCart(2, 25000));
+    clearCartRestrictionsMock.mockImplementationOnce(
+      () =>
+        new Promise<CartResponse>((resolve) => {
+          resolveClear = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => useCart(), { wrapper });
+    await waitFor(() => expect(result.current.state.cart?.version).toBe(1));
+
+    let clearPromise!: Promise<void>;
+    act(() => {
+      clearPromise = result.current.clearCartRestrictions();
+      result.current.handleSseCartUpdated();
+    });
+
+    await act(async () => {
+      resolveClear(makeCart(1, 20000));
+      await clearPromise;
+    });
+    await waitFor(() => expect(getCartMock).toHaveBeenCalledTimes(2));
+    expect(result.current.state.cart?.version).toBe(2);
   });
 });

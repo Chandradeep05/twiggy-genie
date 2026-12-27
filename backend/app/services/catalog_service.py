@@ -128,6 +128,38 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _cross_city_restaurant_hint(
+    db: Session,
+    restaurant_query: Optional[str],
+    effective_city: Optional[str],
+) -> Optional[str]:
+    """Return an explanation if a named restaurant exists only outside ``effective_city``."""
+    if not restaurant_query or not restaurant_query.strip() or not effective_city:
+        return None
+    rq_pattern = f"%{_escape_like(restaurant_query.strip())}%"
+    rows = db.execute(
+        select(Restaurant.city, Restaurant.is_open).where(
+            Restaurant.name.ilike(rq_pattern, escape="\\"),
+            func.lower(Restaurant.city) != effective_city.lower(),
+        )
+    ).all()
+    if not rows:
+        return None
+    open_cities = sorted({city for city, is_open in rows if city and is_open})
+    if open_cities:
+        return (
+            f"Matching restaurant '{restaurant_query.strip()}' exists in other city/cities: "
+            f"{', '.join(open_cities)} (active city filter is '{effective_city}')."
+        )
+    closed_cities = sorted({city for city, _ in rows if city})
+    if not closed_cities:
+        return None
+    return (
+        f"Matching restaurant '{restaurant_query.strip()}' exists in other city/cities: "
+        f"{', '.join(closed_cities)}, currently closed (active city filter is '{effective_city}')."
+    )
+
+
 def _build_dish_item(
     dish: Dish,
     rest_name: str,
@@ -314,6 +346,9 @@ def search_restaurants(
         explanations = []
         if closed_filtered:
             explanations.append(f"{closed_filtered} restaurant(s) excluded because they are currently closed.")
+        city_hint = _cross_city_restaurant_hint(db, q.restaurant_query, effective_city)
+        if city_hint:
+            explanations.append(city_hint)
         return RestaurantDiscoveryResponse(
             items=[],
             pagination=_pagination(page, page_size, 0),
@@ -416,6 +451,10 @@ def search_restaurants(
         )
     if ctx.has_allergens:
         explanations.append("Cross-contamination information is unavailable; allergen-free food cannot be guaranteed.")
+    if total == 0:
+        city_hint = _cross_city_restaurant_hint(db, q.restaurant_query, effective_city)
+        if city_hint:
+            explanations.append(city_hint)
 
     return RestaurantDiscoveryResponse(
         items=page_items,

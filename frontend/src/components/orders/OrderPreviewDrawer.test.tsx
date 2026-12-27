@@ -644,4 +644,27 @@ describe("OrderPreviewDrawer & OrderPreviewContext", () => {
     fireEvent.click(screen.getByRole("button", { name: "Set Conv B" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
+
+  it("falls back to preview delivery address when transient getProfile fetch fails", async () => {
+    getProfileMock.mockRejectedValueOnce(
+      new ApiError({ status: 503, code: "SERVICE_UNAVAILABLE", message: "Profile temporarily down" })
+    );
+    previewOrderMock.mockResolvedValueOnce(
+      makePreview({
+        confirmation_id: CONF_ID,
+        delivery_address: "42 MG Road, Bengaluru",
+        delivery_city: "Bengaluru",
+      })
+    );
+
+    render(
+      <OrderPreviewProvider>
+        <Harness />
+      </OrderPreviewProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Preview" }));
+    expect(await screen.findByText(/42 MG Road, Bengaluru/)).toBeInTheDocument();
+    expect(screen.queryByText(/Delivery address required/i)).not.toBeInTheDocument();
+  });
 });

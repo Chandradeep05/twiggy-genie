@@ -441,9 +441,17 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       if (mutationAbortRef.current === controller) {
         mutationAbortRef.current = null;
         mutatingRef.current = false;
+        if (
+          trailingRefreshQueuedRef.current &&
+          currentUserIdRef.current === requestUserId &&
+          !refreshInFlightRef.current
+        ) {
+          trailingRefreshQueuedRef.current = false;
+          void executeRefresh();
+        }
       }
     }
-  }, [apiClient]);
+  }, [apiClient, executeRefresh]);
 
   const dismissMutationError = useCallback(() => {
     dispatch({ type: "CLEAR_MUTATION_ERROR" });
@@ -473,6 +481,10 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   );
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;
+}
+
+export function useOptionalCart(): CartContextValue | null {
+  return useContext(CartContext);
 }
 
 export function useCart(): CartContextValue {

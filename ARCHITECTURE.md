@@ -20,8 +20,8 @@ flowchart LR
     FastAPI --> GenieOrch["GenieOrchestrator (7-Tool Loop)"]
     GenieOrch --> DomainServices
 
-    GenieOrch --> AIGateway["FallbackAIProvider"]
-    AIGateway -->|"Primary (v1beta)"| Gemini["GeminiProvider (gemini-helium)"]
+    GenieOrch --> AIGateway["FallbackAIProvider + CircuitBreaker"]
+    AIGateway -->|"Primary (v1beta)"| Gemini["GeminiProvider (gemini-3.1-flash-lite)"]
     AIGateway -->|"Pre-Output Fallback"| Groq["GroqProvider (openai/gpt-oss-120b)"]
 
     DomainServices --> Postgres["PostgreSQL 17 / Supabase PostgreSQL (RLS 0007)"]

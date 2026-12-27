@@ -40,6 +40,7 @@ DATASET_DIR = REPO_ROOT / "dataset" / "twiggy_genie_v1"
 TEST_JWT_SECRET = "test-only-hs256-signing-secret-do-not-use-in-prod-32bytes"
 
 
+@pytest.mark.skipif(not DATASET_DIR.exists(), reason="Optional competition dataset directory not present")
 def test_real_dataset_dry_run_reconciliation() -> None:
     restaurants, dishes, report = load_and_validate_dataset(DATASET_DIR)
     assert report.restaurants_validated == 120
@@ -159,6 +160,7 @@ def test_allergen_eight_condition_safety_matrix() -> None:
     assert norm.unsupported == ["fish", "seafood"]
 
 
+@pytest.mark.skipif(not DATASET_DIR.exists(), reason="Optional competition dataset directory not present")
 def test_diet_hierarchy_and_full_dataset_safety() -> None:
     _, dishes, _ = load_and_validate_dataset(DATASET_DIR)
     jain_ok = [d for d in dishes if is_diet_compatible(d["veg_type"], d["jain_friendly"], "jain")]

@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import anyio
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -21,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.groq_provider import GroqProvider
-from app.ai.provider import AIProvider, FallbackAIProvider
+from app.ai.provider import AIProvider, FallbackAIProvider, get_default_circuit_breaker
 from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_short_lived
 from app.config import Settings, get_settings
 from app.db.conversation_primitives import hash_turn_content
@@ -76,7 +75,11 @@ def get_genie_provider(settings: Settings = Depends(get_settings)) -> AIProvider
         if settings.ai_fallback_provider is not None
         else None
     )
-    return FallbackAIProvider(primary, fallback)
+    return FallbackAIProvider(
+        primary,
+        fallback,
+        circuit_breaker=get_default_circuit_breaker(),
+    )
 
 
 def _to_conv_response(conv: Conversation) -> ConversationResponse:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,9 +19,12 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.ai.provider import (
+    _FALLBACK_ELIGIBLE_CODES,
     AIProvider,
     AssistantDeltaEvent,
     CanonicalToolCall,
+    FallbackAIProvider,
+    ProviderAttemptTelemetry,
     ProviderCompleteEvent,
     ProviderErrorEvent,
     ProviderMessage,
@@ -55,6 +59,34 @@ MAX_TOOL_CALLS_PER_TURN = 12
 TOOL_TIMEOUT_SECONDS = 10.0
 
 logger = logging.getLogger("twiggy.genie.orchestrator")
+
+
+def user_facing_provider_error_message(code: str, raw_message: str) -> str:
+    """Convert internal provider error strings into clear, actionable user-facing messages."""
+    if code == "PROVIDER_RATE_LIMITED":
+        return (
+            "Genie's AI service is temporarily at its usage limit. "
+            "Your cart and conversation are safe — please retry in a moment."
+        )
+    if code == "PROVIDER_TIMEOUT":
+        return (
+            "Genie's AI service timed out while generating a response. "
+            "Your cart and conversation are safe — please retry in a moment."
+        )
+    if code in ("PROVIDER_UNAVAILABLE", "PROVIDER_UNCONFIGURED"):
+        return (
+            "Genie's AI service is temporarily unavailable. "
+            "Your cart and conversation are safe — please try again shortly."
+        )
+    if code == "PROVIDER_STREAM_INTERRUPTED":
+        return "Assistant response stream was interrupted; please retry."
+    if code == "PROVIDER_INVALID_CREDENTIALS":
+        return "Genie's AI provider credentials could not be verified. Please contact support."
+    if code == "PROVIDER_MODEL_UNAVAILABLE":
+        return "Genie's configured AI model is temporarily unavailable. Please try again later."
+    if code == "PROVIDER_PROTOCOL_ERROR":
+        return "Genie could not complete that request due to a formatting error. Please rephrase and try again."
+    return "Genie encountered an AI service error. Please try again."
 
 
 @dataclass(frozen=True)
@@ -293,6 +325,49 @@ class GenieOrchestrator:
         finally:
             db.close()
 
+    async def _stream_provider_once(
+        self,
+        provider: AIProvider,
+        messages: list[ProviderMessage],
+        *,
+        turn_seq: int,
+        emit: Callable[[OrchestratorEvent], None],
+    ) -> tuple[list[str], list[CanonicalToolCall], str | None, str | None, ProviderErrorEvent | None]:
+        """Collect one streaming attempt from ``provider``, emitting text deltas live."""
+        text_parts: list[str] = []
+        tool_calls: list[CanonicalToolCall] = []
+        used_provider: str | None = None
+        used_model: str | None = None
+        provider_error: ProviderErrorEvent | None = None
+
+        async for ev in provider.stream_turn(
+            messages,
+            GENIE_TOOL_SCHEMAS,
+            turn_seq=turn_seq,
+        ):
+            if isinstance(ev, AssistantDeltaEvent):
+                text_parts.append(ev.delta)
+                emit(AssistantTextDeltaEvent(delta=ev.delta))
+            elif isinstance(ev, ToolCallCompleteEvent):
+                tool_calls.append(ev.tool_call)
+            elif isinstance(ev, ProviderCompleteEvent):
+                used_provider = ev.provider
+                used_model = ev.model
+            elif isinstance(ev, ProviderErrorEvent):
+                if text_parts and ev.code != "PROVIDER_STREAM_INTERRUPTED":
+                    provider_error = ProviderErrorEvent(
+                        provider=ev.provider,
+                        code="PROVIDER_STREAM_INTERRUPTED",
+                        message="Assistant response stream was interrupted; please retry.",
+                        retryable=True,
+                        http_status=ev.http_status,
+                    )
+                else:
+                    provider_error = ev
+                break
+
+        return text_parts, tool_calls, used_provider, used_model, provider_error
+
     async def run_turn(
         self,
         *,
@@ -395,34 +470,83 @@ class GenieOrchestrator:
                         events=events,
                     )
 
-                text_parts: list[str] = []
-                tool_calls: list[CanonicalToolCall] = []
-                used_provider: str | None = None
-                used_model: str | None = None
-                provider_error: ProviderErrorEvent | None = None
+                text_parts, tool_calls, used_provider, used_model, provider_error = (
+                    await self._stream_provider_once(
+                        self._provider,
+                        messages,
+                        turn_seq=iteration,
+                        emit=_emit,
+                    )
+                )
 
-                async for ev in self._provider.stream_turn(
-                    messages,
-                    GENIE_TOOL_SCHEMAS,
-                    turn_seq=iteration,
+                if (
+                    provider_error is not None
+                    and not text_parts
+                    and isinstance(self._provider, FallbackAIProvider)
+                    and self._provider.fallback is not None
+                    and provider_error.code in _FALLBACK_ELIGIBLE_CODES
+                    and provider_error.provider != getattr(self._provider.fallback, "name", None)
                 ):
-                    if isinstance(ev, AssistantDeltaEvent):
-                        text_parts.append(ev.delta)
-                        _emit(AssistantTextDeltaEvent(delta=ev.delta))
-                    elif isinstance(ev, ToolCallCompleteEvent):
-                        tool_calls.append(ev.tool_call)
-                    elif isinstance(ev, ProviderCompleteEvent):
-                        used_provider = ev.provider
-                        used_model = ev.model
-                    elif isinstance(ev, ProviderErrorEvent):
-                        provider_error = ev
-                        break
+                    # Primary failed after yielding unexecuted tool chunks (before ProviderCompleteEvent
+                    # or any streamed prose): safely discard buffered tool calls and recover on fallback.
+                    # FallbackAIProvider already emitted telemetry for the primary attempt.
+                    primary_model = getattr(self._provider.primary, "model", None) or used_model
+                    if self._provider.circuit_breaker is not None and provider_error.provider:
+                        self._provider.circuit_breaker.record_failure(
+                            provider_error.provider,
+                            provider_error.code,
+                            model=primary_model,
+                            http_status=provider_error.http_status,
+                        )
+                    fb = self._provider.fallback
+                    fb_started = time.monotonic()
+                    text_parts, tool_calls, used_provider, used_model, provider_error = (
+                        await self._stream_provider_once(
+                            fb,
+                            messages,
+                            turn_seq=iteration,
+                            emit=_emit,
+                        )
+                    )
+                    fb_latency_ms = int((time.monotonic() - fb_started) * 1000)
+                    fb_name = getattr(fb, "name", None) or used_provider or "fallback"
+                    fb_model = getattr(fb, "model", None) or used_model
+                    if self._provider.circuit_breaker is not None:
+                        if provider_error is None:
+                            self._provider.circuit_breaker.record_success(fb_name, model=fb_model)
+                        else:
+                            self._provider.circuit_breaker.record_failure(
+                                fb_name,
+                                provider_error.code,
+                                model=fb_model,
+                                http_status=provider_error.http_status,
+                            )
+                    self._provider._emit_telemetry(
+                        ProviderAttemptTelemetry(
+                            provider=fb_name,
+                            model=fb_model,
+                            role="fallback",
+                            turn_seq=iteration,
+                            latency_ms=fb_latency_ms,
+                            outcome="completed" if provider_error is None else "error",
+                            error_code=provider_error.code if provider_error is not None else None,
+                            http_status=provider_error.http_status if provider_error is not None else None,
+                            fallback_activated=True,
+                            first_chunk_ms=None,
+                            chunks_received=len(text_parts) + len(tool_calls),
+                            failure_phase=None if provider_error is None else "after_stream_started",
+                            timeout_seconds=self._settings.ai_request_timeout_seconds,
+                        )
+                    )
 
                 if provider_error is not None:
+                    friendly_msg = user_facing_provider_error_message(
+                        provider_error.code, provider_error.message
+                    )
                     _emit(
                         TurnErrorEvent(
                             code=provider_error.code,
-                            message=provider_error.message,
+                            message=friendly_msg,
                             retryable=provider_error.retryable,
                         )
                     )
@@ -430,7 +554,7 @@ class GenieOrchestrator:
                         status="error",
                         turn_id=turn_id,
                         error_code=provider_error.code,
-                        error_message=provider_error.message,
+                        error_message=friendly_msg,
                         tool_calls_executed=total_tools_executed,
                         events=events,
                     )

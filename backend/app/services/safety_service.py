@@ -108,6 +108,12 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
     ("walnut", "tree_nut"),
     ("pecans", "tree_nut"),
     ("pecan", "tree_nut"),
+    ("kaaju", "tree_nut"),
+    ("kaju", "tree_nut"),
+    ("badaam", "tree_nut"),
+    ("badam", "tree_nut"),
+    ("pista", "tree_nut"),
+    ("akhrot", "tree_nut"),
     ("peanut-butter", "peanut"),
     ("peanut butter", "peanut"),
     ("ground-nuts", "peanut"),
@@ -116,6 +122,9 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
     ("ground nut", "peanut"),
     ("groundnuts", "peanut"),
     ("groundnut", "peanut"),
+    ("moongfali", "peanut"),
+    ("mungfali", "peanut"),
+    ("moongphali", "peanut"),
     ("peanuts", "peanut"),
     ("peanut", "peanut"),
     ("crustaceans", "shellfish"),
@@ -126,6 +135,8 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
     ("prawns", "shellfish"),
     ("prawn", "shellfish"),
     ("shrimp", "shellfish"),
+    ("jhinga", "shellfish"),
+    ("chingri", "shellfish"),
     ("crabs", "shellfish"),
     ("crab", "shellfish"),
     ("soybeans", "soy"),
@@ -144,9 +155,20 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
     ("cow milk", "dairy"),
     ("lactose", "dairy"),
     ("dairy", "dairy"),
+    ("doodh", "dairy"),
+    ("dudh", "dairy"),
+    ("paneer", "dairy"),
+    ("makkhan", "dairy"),
+    ("dahi", "dairy"),
+    ("curd", "dairy"),
+    ("ghee", "dairy"),
     ("milk", "dairy"),
     ("gluten", "gluten"),
     ("wheat", "gluten"),
+    ("gehun", "gluten"),
+    ("gehu", "gluten"),
+    ("maida", "gluten"),
+    ("atta", "gluten"),
     ("egg-whites", "egg"),
     ("egg-white", "egg"),
     ("egg whites", "egg"),
@@ -155,6 +177,9 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
     ("egg-yolk", "egg"),
     ("egg yolks", "egg"),
     ("egg yolk", "egg"),
+    ("andey", "egg"),
+    ("ande", "egg"),
+    ("anda", "egg"),
     ("eggs", "egg"),
     ("egg", "egg"),
 )
@@ -163,6 +188,7 @@ _ALLERGEN_TERM_MAP: tuple[tuple[str, str], ...] = (
 # so downstream safety checks fail closed without inventing canonical mappings.
 _KNOWN_UNSUPPORTED_ALLERGENS: frozenset[str] = frozenset(
     {
+        "seafood",
         "sesame",
         "fish",
         "mustard",
@@ -198,14 +224,16 @@ _SUFFIX_ALLERGEN_LIST_RE = re.compile(
 # (including "No dairy, mild peanut allergy" and ", nor am I ...") WITHOUT breaking lists.
 _CLAUSE_SPLIT_RE = re.compile(
     r"[.;!?\n]+"
-    r"|\s*(?:,\s*)?\b(?:but|however|although|though|yet|actually|instead)\b\s*"
+    r"|\s*(?:,\s*)?\b(?:but|however|although|though|yet|actually|instead|lekin)\b\s*"
     r"|,\s+(?=(?:i\s+|i'?m\s+|we\s+|my\s+|strictly\s+|keep\s+it\s+|only\s+|not\s+|no\s+|"
     r"never\s+|neither\s+|nor\b|none\s+|don'?t\s+|do\s+not\s+|cannot\s+|can'?t\s+|"
     r"must\s+avoid\b|avoid\b|please\s+avoid\b|mild\s+|severe\s+|moderate\s+|slight\s+|"
     r"allergic\b|intolerant\b|celiac\b|lactose\b|ignore\b|"
     r"tell\s+me\s+(?:if|whether)\b|let\s+me\s+know\s+(?:if|whether)\b|check\s+(?:if|whether)\b|"
     r"also\s+(?:i\s+|i'?m\s+|allergic\b|cannot\b|can'?t\b|avoid\b)))"
-    r"|\s+\b(?:and|or)\s+(?=(?:i\s+|i'?m\s+|we\s+|my\s+)(?:am\b|have\b|do\b|don'?t\b|cannot\b|can'?t\b|avoid\b|must\b|need\b|never\b|eat\b|love\b|prefer\b))",
+    r"|\s+\b(?:and|or)\s+(?=(?:i\s+|i'?m\s+|we\s+|my\s+)(?:am\b|have\b|do\b|don'?t\b|cannot\b|can'?t\b|avoid\b|must\b|need\b|never\b|eat\b|love\b|prefer\b)|(?:mujhe|mujhko|mere|meri|mera|hum|main|mai)\b)"
+    r"|(?<=\bhai)\s+\b(?:aur|and)\b\s+"
+    r"|(?<=\bhain)\s+\b(?:aur|and)\b\s+",
     re.IGNORECASE,
 )
 
@@ -260,7 +288,12 @@ _THIRD_PARTY_CLAUSE_RE = re.compile(
     r"coworker|colleague|boss|guest|guests|client)|a\s+friend|someone|somebody)|"
     r"(?:he|she|they))\s+"
     r"(?:is|are|was|were|has|have|had|cannot|can'?t|can\s+not|do\s+not|don'?t|"
-    r"does\s+not|doesn'?t|never|must|needs?\s+to|avoids?|eats?|follows?|prefers?)\b[^,.;!?\n]*",
+    r"does\s+not|doesn'?t|never|must|needs?\s+to|avoids?|eats?|follows?|prefers?)\b[^,.;!?\n]*"
+    r"|\b(?:for\s+)?(?:mer[aei]\s+(?:dost|friend|roommate|partner|spouse|wife|husband|"
+    r"bhai|brother|behen|sister|beta|son|beti|daughter|bacha|bachche|kids?|maa|mummy|"
+    r"papa|dad|parents?|family|cousin|guest)|"
+    r"usko|unko|usey|unhe|unhein|usse)(?:\s+(?:ko|ke\s+liye|ki))?\b"
+    r"(?:(?!\b(?:aur|and|lekin)\s+(?:mujhe|mujhko|mere|meri|mera|hum|main|mai|i|we)\b)[^,.;!?\n])*",
     re.IGNORECASE,
 )
 
@@ -320,6 +353,20 @@ _NEGATED_ALLERGY_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:[a-z\-]+\s+){0,3}intoleran\w*",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:no|not(?!\s+only)|never(?:\s+been)?|no\s+longer|without|zero)\s+"
+        r"(?:(?:a|an|any|really|actually|very|at\s+all)\s+)*"
+        r"(?:[a-z0-9\-]+[\s\-]+){0,4}(?:sensitive|intolerant)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:\b(?:mujhe|mujhko|hum|hume|hame|hamein|mai|main|me)\s+)?"
+        rf"(?:{_ANY_LIST_ITEM_RE}(?:\s*(?:,|/|\band\b|\bor\b|\baur\b)\s*{_ANY_LIST_ITEM_RE})*"
+        rf"|[a-z0-9\-]+)(?:\s+(?:se|ki|ka|ke|khane\s+se|peene\s+se|koi))*\s+"
+        rf"\b(?:allerg(?:y|ies)|intoleran\w*|dikkat|problem|khujli|sujan|soojan)\b"
+        rf"(?:\s+bilkul)?\s+(?:nahi+|nahin|nhi)(?:\s+hai|\s+hain|\s+hota|\s+hoti)?\b",
+        re.IGNORECASE,
+    ),
 )
 
 _REMOVAL_REQUEST_RE = re.compile(
@@ -332,24 +379,24 @@ _REMOVAL_REQUEST_RE = re.compile(
 _NEGATED_DIET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:not|n'?t|no|never|no\s+longer)\s+"
-        r"(?:(?:a|an|the|really|actually|strictly|strict|purely|exclusively|totally|completely)\s+){0,3}"
-        r"(?:non[- ]?veg(?:etarian)?|veg(?:etarian)?|vegan|jain|eggetarian)"
+        r"(?:(?:a|an|the|really|actually|strictly|strict|pure(?:ly)?|exclusively|totally|completely)\s+){0,3}"
+        r"(?:non[- ]?veg(?:etarian)?|veg(?:etarian)?|vegan|jain|eggetarian|(?:shuddh\s+)?shakahari)"
         r"(?:\s+(?:food|diet|only|friendly|dishes|options?|anymore|needed|necessary))?\b",
         re.IGNORECASE,
     ),
     re.compile(
         r"\b(?:don'?t|do\s+not|doesn'?t|does\s+not|no\s+longer)\s+"
         r"(?:need|want|eat|follow|require|keep\s+it|like|enjoy|care\s+for)\s+"
-        r"(?:(?:a|an|any|strictly|strict)\s+){0,2}"
-        r"(?:non[- ]?veg(?:etarian)?|veg(?:etarian)?|vegan|jain|eggetarian)"
+        r"(?:(?:a|an|any|strictly|strict|pure)\s+){0,2}"
+        r"(?:non[- ]?veg(?:etarian)?|veg(?:etarian)?|vegan|jain|eggetarian|(?:shuddh\s+)?shakahari)"
         r"(?:\s+(?:food|diet|only|friendly|dishes|options?))?\b",
         re.IGNORECASE,
     ),
     re.compile(
         r"\b(?:anti[- ]?|hate|hates|hating|dislike|dislikes|can'?t\s+stand|"
         r"not\s+(?:a\s+)?fan\s+of|not\s+into)\s*"
-        r"(?:(?:a|an|any|strictly|strict)\s+){0,2}"
-        r"(?:veg(?:etarian)?|vegan|jain|eggetarian)(?:\s+(?:food|diet|dishes|options?))?\b",
+        r"(?:(?:a|an|any|strictly|strict|pure)\s+){0,2}"
+        r"(?:veg(?:etarian)?|vegan|jain|eggetarian|(?:shuddh\s+)?shakahari)(?:\s+(?:food|diet|dishes|options?))?\b",
         re.IGNORECASE,
     ),
 )
@@ -370,8 +417,9 @@ _TRIGGER_RE = re.compile(
     r"|(?P<avoidance>cannot\s+eat:?|can'?t\s+eat:?|cannot\s+have:?|can'?t\s+have:?|"
     r"don'?t\s+eat:?|do\s+not\s+eat:?|don'?t\s+have:?|do\s+not\s+have:?|"
     r"don'?t\s+give(?:\s+me)?:?|do\s+not\s+give(?:\s+me)?:?|"
+    r"don'?t\s+(?:put|add|include|use):?|do\s+not\s+(?:put|add|include|use):?|"
     r"must\s+avoid:?|need\s+to\s+avoid:?|please\s+avoid:?|avoid:?|"
-    r"stay\s+away\s+from:?|free\s+of:?|exclude:?|without:?)"
+    r"stay\s+away\s+from:?|free\s+of:?|exclude:?|without:?|bina:?)"
     r")\s*",
     re.IGNORECASE,
 )
@@ -385,7 +433,21 @@ _DIRECT_NO_LIST_RE = re.compile(
 )
 
 _SUFFIX_TRIGGER_RE = re.compile(
-    rf"\b(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s*[- ]?(?P<kind>allerg\w*|intoleran\w*|free)\b",
+    rf"\b(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s*(?:[- ]|\s+(?:se|khane\s+se|ki)\s+)?(?P<kind>allerg\w*|intoleran\w*|sensitiv\w*|free)\b",
+    re.IGNORECASE,
+)
+
+_SYMPTOM_WORDS = (
+    r"(?:hives|rash(?:es)?|itching|swelling|throat\s+(?:tightness|itching|swelling)|"
+    r"anaphylax\w*|allergic\s+reaction|stomach\s+(?:ache|pain|upset)|"
+    r"khujli|sujan|soojan|pet\s+kharab|ultee|ulti)"
+)
+
+_SYMPTOM_CAUSE_RE = re.compile(
+    rf"\b(?:(?:eating|having)\s+)?(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
+    rf"(?:give|gives|cause|causes|trigger|triggers|brings?\s+on)\s+(?:me\s+)?{_SYMPTOM_WORDS}\b"
+    rf"|\b(?:(?:eating|having)\s+)?(?P<h_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+(?:se|khane\s+se|peene\s+se)\s+[^,.;!?\n]{{0,40}}?{_SYMPTOM_WORDS}\b"
+    rf"|\b{_SYMPTOM_WORDS}\s+(?:hot[ia]\s+hai|hote\s+hain)\s+(?:when\s+i\s+eat\s+|from\s+)?(?P<t_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})(?:\s+khane\s+se|\s+se)?\b",
     re.IGNORECASE,
 )
 
@@ -516,11 +578,19 @@ _UNSUPPORTED_STOP_WORDS: frozenset[str] = frozenset(
 )
 
 _DIET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("jain", re.compile(r"\bjain(?:\s+food|\s+only|\s+diet|-friendly)?\b", re.IGNORECASE)),
+    (
+        "jain",
+        re.compile(
+            r"\bjain(?:\s+food|\s+only|\s+diet|\s+khana|-friendly)?\b"
+            r"|\bbina\s+(?:pya+z|onion)\s+(?:aur\s+|and\s+)?(?:lahsun|lehsun|garlic)\b",
+            re.IGNORECASE,
+        ),
+    ),
     (
         "veg",
         re.compile(
             r"\b(?:i\s+am|i'?m|strictly|keep\s+it|only)\s+(?:a\s+)?(?:veg|vegetarian|vegan)\b"
+            r"|\b(?:veg|vegetarian)\s+only\b|\bpure\s+veg\b|\bshuddh\s+shakahari\b|\bshakahari\b"
             r"|(?<!non-)(?<!non\s)\bvegetarian\b|\bvegan\b|\bno\s+meat\b",
             re.IGNORECASE,
         ),
@@ -646,11 +716,11 @@ def _extract_from_affirmative_segment(
             target = (
                 allergies
                 if kind_raw.startswith("allerg")
-                else (intolerances if kind_raw.startswith("intoleran") else avoidances)
+                else (intolerances if kind_raw.startswith(("intoleran", "sensitiv")) else avoidances)
             )
             for item in _split_list_items(m_suf.group("items")):
                 d, canon, unsup = _classify_list_item(
-                    item, allow_open_unsupported=kind_raw.startswith(("allerg", "intoleran"))
+                    item, allow_open_unsupported=kind_raw.startswith(("allerg", "intoleran", "sensitiv"))
                 )
                 if d:
                     diets.append(d)
@@ -700,18 +770,30 @@ def _extract_from_affirmative_segment(
     if re.search(r"\bceliac\b", cleaned, re.IGNORECASE):
         intolerances.append("gluten")
 
-    # 7. Extract suffix forms ("mild peanut allergy", "dairy-free", "sesame allergy")
+    # 6.5. Extract explicit symptom-based allergy triggers ("peanuts give me hives", "moongfali se khujli")
+    #      before prefix triggers, and mask matched symptom phrases cleanly.
+    for m_sym in _SYMPTOM_CAUSE_RE.finditer(cleaned):
+        raw_items = m_sym.group("items") or m_sym.group("h_items") or m_sym.group("t_items") or ""
+        for item in _split_list_items(raw_items):
+            d, canon, unsup = _classify_list_item(item, allow_open_unsupported=False)
+            if d:
+                diets.append(d)
+            allergies.extend(canon)
+            unsupported.extend(unsup)
+    cleaned = _SYMPTOM_CAUSE_RE.sub(" , ", cleaned)
+
+    # 7. Extract suffix forms ("mild peanut allergy", "dairy-free", "gluten-sensitive", "sesame allergy")
     #    and mask them out so Step 8 prefix triggers do not double-count roles.
     for m_suf in _SUFFIX_TRIGGER_RE.finditer(cleaned):
         kind_raw = m_suf.group("kind").lower()
         target = (
             allergies
             if kind_raw.startswith("allerg")
-            else (intolerances if kind_raw.startswith("intoleran") else avoidances)
+            else (intolerances if kind_raw.startswith(("intoleran", "sensitiv")) else avoidances)
         )
         for item in _split_list_items(m_suf.group("items")):
             d, canon, unsup = _classify_list_item(
-                item, allow_open_unsupported=kind_raw.startswith(("allerg", "intoleran"))
+                item, allow_open_unsupported=kind_raw.startswith(("allerg", "intoleran", "sensitiv"))
             )
             if d:
                 diets.append(d)

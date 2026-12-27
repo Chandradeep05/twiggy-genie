@@ -162,18 +162,19 @@ class GeminiProvider:
         return "configured_unverified"
 
     @staticmethod
-    def build_client_http_options() -> gt.HttpOptions:
+    def build_client_http_options(*, timeout_ms: int | None = None) -> gt.HttpOptions:
         """Build explicit SDK HTTP options so fallback/retry remains owned by FallbackAIProvider."""
         return gt.HttpOptions(
             api_version=GEMINI_API_VERSION,
             retry_options=gt.HttpRetryOptions(attempts=1),
+            timeout=timeout_ms,
         )
 
     def _get_client(self) -> Any:
         if self._client is None:
             self._client = genai.Client(
                 api_key=self._api_key,
-                http_options=self.build_client_http_options(),
+                http_options=self.build_client_http_options(timeout_ms=self._timeout * 1000),
             )
         return self._client
 
@@ -296,6 +297,7 @@ class GeminiProvider:
             config = gt.GenerateContentConfig(
                 system_instruction=system_instruction,
                 temperature=temperature,
+                automatic_continuation=False,
                 http_options=http_options,
             )
 

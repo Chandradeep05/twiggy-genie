@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextvars import ContextVar
@@ -46,8 +47,159 @@ _FALLBACK_ELIGIBLE_CODES: frozenset[ProviderErrorCode] = frozenset(
         "PROVIDER_RATE_LIMITED",
         "PROVIDER_UNAVAILABLE",
         "PROVIDER_UNCONFIGURED",
+        "PROVIDER_INVALID_CREDENTIALS",
+        "PROVIDER_MODEL_UNAVAILABLE",
     }
 )
+
+_CIRCUIT_COOLDOWN_SECONDS: dict[ProviderErrorCode, float] = {
+    "PROVIDER_RATE_LIMITED": 60.0,
+    "PROVIDER_TIMEOUT": 30.0,
+    "PROVIDER_UNAVAILABLE": 30.0,
+    "PROVIDER_INVALID_CREDENTIALS": 120.0,
+    "PROVIDER_MODEL_UNAVAILABLE": 120.0,
+}
+
+
+def provider_circuit_key(provider: str, model: str | None = None) -> str:
+    """Return canonical circuit-breaker key scoped to provider and model."""
+    return f"{provider}:{model}" if model else provider
+
+
+class ProviderCircuitBreaker:
+    """Thread-safe per-(provider, model) cooldown circuit breaker with single half-open probe."""
+
+    def __init__(self, *, now_fn: Callable[[], float] = time.monotonic) -> None:
+        self._now = now_fn
+        self._lock = threading.Lock()
+        self._open_until: dict[str, float] = {}
+        self._last_error_code: dict[str, ProviderErrorCode] = {}
+        self._last_http_status: dict[str, int | None] = {}
+        self._probe_in_flight: set[str] = set()
+
+    def _clear_key(self, key: str) -> None:
+        self._open_until.pop(key, None)
+        self._last_error_code.pop(key, None)
+        self._last_http_status.pop(key, None)
+
+    def is_open(self, provider: str, *, model: str | None = None) -> bool:
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            if key in self._probe_in_flight:
+                return True
+            until = self._open_until.get(key)
+            if until is None:
+                return False
+            if self._now() >= until:
+                self._clear_key(key)
+                return False
+            return True
+
+    def try_acquire_attempt(
+        self, provider: str, *, model: str | None = None
+    ) -> tuple[bool, ProviderErrorCode | None, int | None, bool]:
+        """Return ``(allowed, tripped_code, tripped_http_status, is_half_open_probe)``."""
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            if key in self._probe_in_flight:
+                return (
+                    False,
+                    self._last_error_code.get(key) or "PROVIDER_UNAVAILABLE",
+                    self._last_http_status.get(key),
+                    False,
+                )
+            until = self._open_until.get(key)
+            if until is None:
+                return True, None, None, False
+            if self._now() < until:
+                return (
+                    False,
+                    self._last_error_code.get(key) or "PROVIDER_UNAVAILABLE",
+                    self._last_http_status.get(key),
+                    False,
+                )
+            # Cooldown expired: allow exactly one half-open probe while keeping other callers
+            # short-circuited until this probe finishes or is released.
+            self._open_until.pop(key, None)
+            self._probe_in_flight.add(key)
+            return True, None, None, True
+
+    def release_probe(self, provider: str, *, model: str | None = None) -> None:
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            if key in self._probe_in_flight:
+                self._probe_in_flight.discard(key)
+                if key not in self._open_until:
+                    self._last_error_code.pop(key, None)
+                    self._last_http_status.pop(key, None)
+
+    def last_error_code(self, provider: str, *, model: str | None = None) -> ProviderErrorCode | None:
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            until = self._open_until.get(key)
+            if until is not None and self._now() >= until and key not in self._probe_in_flight:
+                self._clear_key(key)
+                return None
+            return self._last_error_code.get(key)
+
+    def remaining_cooldown_seconds(self, provider: str, *, model: str | None = None) -> float:
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            until = self._open_until.get(key)
+            if until is None:
+                return 0.0
+            rem = until - self._now()
+            if rem <= 0:
+                if key not in self._probe_in_flight:
+                    self._clear_key(key)
+                else:
+                    self._open_until.pop(key, None)
+                return 0.0
+            return rem
+
+    def record_success(self, provider: str, *, model: str | None = None) -> None:
+        key = provider_circuit_key(provider, model)
+        with self._lock:
+            self._probe_in_flight.discard(key)
+            self._clear_key(key)
+
+    def record_failure(
+        self,
+        provider: str,
+        code: ProviderErrorCode,
+        *,
+        model: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        key = provider_circuit_key(provider, model)
+        cooldown = _CIRCUIT_COOLDOWN_SECONDS.get(code)
+        with self._lock:
+            self._probe_in_flight.discard(key)
+            if cooldown is None:
+                return
+            self._open_until[key] = self._now() + cooldown
+            self._last_error_code[key] = code
+            self._last_http_status[key] = http_status
+
+    def reset(self) -> None:
+        with self._lock:
+            self._open_until.clear()
+            self._last_error_code.clear()
+            self._last_http_status.clear()
+            self._probe_in_flight.clear()
+
+
+_DEFAULT_CIRCUIT_BREAKER = ProviderCircuitBreaker()
+
+
+def get_default_circuit_breaker() -> ProviderCircuitBreaker:
+    """Return process-wide shared provider circuit breaker."""
+    return _DEFAULT_CIRCUIT_BREAKER
+
+
+def reset_default_circuit_breaker() -> None:
+    """Clear process-wide provider circuit breaker state (used in tests)."""
+    _DEFAULT_CIRCUIT_BREAKER.reset()
 
 
 class ProviderError(Exception):
@@ -400,10 +552,12 @@ class FallbackAIProvider:
         fallback: AIProvider | None = None,
         *,
         on_telemetry: Callable[[ProviderAttemptTelemetry], None] | None = None,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
         self._on_telemetry = on_telemetry
+        self.circuit_breaker = circuit_breaker
 
     def _emit_telemetry(self, entry: ProviderAttemptTelemetry) -> None:
         if self._on_telemetry is None or _in_telemetry_callback.get():
@@ -460,46 +614,14 @@ class FallbackAIProvider:
                 else None
             )
 
-            def _record_chunk(counted: bool = True, *, start_ts: float = started) -> None:
-                nonlocal first_chunk_ms, chunks_received
-                if first_chunk_ms is None:
-                    first_chunk_ms = int((time.monotonic() - start_ts) * 1000)
-                if counted:
-                    chunks_received += 1
-
-            async for event in provider.stream_turn(
-                messages, tools, turn_seq=turn_seq, temperature=temperature
-            ):
-                if isinstance(event, AssistantDeltaEvent):
-                    emitted_text = True
-                    _record_chunk(True)
-                    yield event
-                    continue
-
-                if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent, ToolCallCompleteEvent)):
-                    emitted_tool = True
-                    if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent)):
-                        counted_tool_call_ids.add(event.tool_call_id)
-                        _record_chunk(True)
-                    else:
-                        is_new_tool_chunk = event.tool_call.id not in counted_tool_call_ids
-                        counted_tool_call_ids.add(event.tool_call.id)
-                        _record_chunk(is_new_tool_chunk)
-                    yield event
-                    continue
-
-                if isinstance(event, ProviderErrorEvent):
-                    latency_ms = int((time.monotonic() - started) * 1000)
-                    failure_phase: Literal["before_first_chunk", "after_stream_started"] = (
-                        "after_stream_started" if chunks_received > 0 else "before_first_chunk"
-                    )
-                    can_fallback = (
-                        not is_last
-                        and not emitted_text
-                        and not emitted_tool
-                        and event.code in _FALLBACK_ELIGIBLE_CODES
-                    )
-                    if can_fallback:
+            is_probe = False
+            if not is_last and self.circuit_breaker is not None:
+                allowed, tripped_code, tripped_http_status, is_probe = (
+                    self.circuit_breaker.try_acquire_attempt(prov_name, model=prov_model)
+                )
+                if not allowed:
+                    effective_code: ProviderErrorCode = tripped_code or "PROVIDER_UNAVAILABLE"
+                    if effective_code in _FALLBACK_ELIGIBLE_CODES:
                         fallback_activated = True
                         self._emit_telemetry(
                             ProviderAttemptTelemetry(
@@ -507,83 +629,170 @@ class FallbackAIProvider:
                                 model=prov_model,
                                 role=role,
                                 turn_seq=turn_seq,
-                                latency_ms=latency_ms,
+                                latency_ms=0,
                                 outcome="fallback_triggered",
-                                error_code=event.code,
-                                http_status=event.http_status,
+                                error_code=effective_code,
+                                http_status=tripped_http_status,
                                 fallback_activated=True,
-                                first_chunk_ms=first_chunk_ms,
-                                chunks_received=chunks_received,
-                                failure_phase=failure_phase,
+                                first_chunk_ms=None,
+                                chunks_received=0,
+                                failure_phase="before_first_chunk",
                                 timeout_seconds=timeout_seconds,
                             )
                         )
-                        # Safe pre-output fallback to next provider.
-                        break
+                        continue
 
-                    if emitted_text:
-                        self._emit_telemetry(
-                            ProviderAttemptTelemetry(
-                                provider=prov_name,
-                                model=prov_model,
-                                role=role,
-                                turn_seq=turn_seq,
-                                latency_ms=latency_ms,
-                                outcome="stream_interrupted",
-                                error_code="PROVIDER_STREAM_INTERRUPTED",
-                                http_status=event.http_status,
-                                fallback_activated=fallback_activated,
-                                first_chunk_ms=first_chunk_ms,
-                                chunks_received=chunks_received,
-                                failure_phase=failure_phase,
-                                timeout_seconds=timeout_seconds,
-                            )
-                        )
-                        yield ProviderErrorEvent(
-                            provider=event.provider,
-                            code="PROVIDER_STREAM_INTERRUPTED",
-                            message="Assistant response stream was interrupted; please retry.",
-                            retryable=True,
-                            http_status=event.http_status,
-                        )
-                    else:
-                        self._emit_telemetry(
-                            ProviderAttemptTelemetry(
-                                provider=prov_name,
-                                model=prov_model,
-                                role=role,
-                                turn_seq=turn_seq,
-                                latency_ms=latency_ms,
-                                outcome="error",
-                                error_code=event.code,
-                                http_status=event.http_status,
-                                fallback_activated=fallback_activated,
-                                first_chunk_ms=first_chunk_ms,
-                                chunks_received=chunks_received,
-                                failure_phase=failure_phase,
-                                timeout_seconds=timeout_seconds,
-                            )
-                        )
+            def _record_chunk(counted: bool = True, *, start_ts: float = started) -> None:
+                nonlocal first_chunk_ms, chunks_received
+                if first_chunk_ms is None:
+                    first_chunk_ms = int((time.monotonic() - start_ts) * 1000)
+                if counted:
+                    chunks_received += 1
+
+            try:
+                async for event in provider.stream_turn(
+                    messages, tools, turn_seq=turn_seq, temperature=temperature
+                ):
+                    if isinstance(event, AssistantDeltaEvent):
+                        emitted_text = True
+                        _record_chunk(True)
                         yield event
-                    return
+                        continue
 
-                yield event
-            else:
-                # Stream completed normally without error event.
-                latency_ms = int((time.monotonic() - started) * 1000)
-                self._emit_telemetry(
-                    ProviderAttemptTelemetry(
-                        provider=prov_name,
-                        model=prov_model,
-                        role=role,
-                        turn_seq=turn_seq,
-                        latency_ms=latency_ms,
-                        outcome="completed",
-                        fallback_activated=fallback_activated,
-                        first_chunk_ms=first_chunk_ms,
-                        chunks_received=chunks_received,
-                        failure_phase=None,
-                        timeout_seconds=timeout_seconds,
+                    if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent, ToolCallCompleteEvent)):
+                        emitted_tool = True
+                        if isinstance(event, (ToolCallStartEvent, ToolCallDeltaEvent)):
+                            counted_tool_call_ids.add(event.tool_call_id)
+                            _record_chunk(True)
+                        else:
+                            is_new_tool_chunk = event.tool_call.id not in counted_tool_call_ids
+                            counted_tool_call_ids.add(event.tool_call.id)
+                            _record_chunk(is_new_tool_chunk)
+                        yield event
+                        continue
+
+                    if isinstance(event, ProviderErrorEvent):
+                        latency_ms = int((time.monotonic() - started) * 1000)
+                        failure_phase: Literal["before_first_chunk", "after_stream_started"] = (
+                            "after_stream_started" if chunks_received > 0 else "before_first_chunk"
+                        )
+                        can_fallback = (
+                            not is_last
+                            and not emitted_text
+                            and not emitted_tool
+                            and event.code in _FALLBACK_ELIGIBLE_CODES
+                        )
+                        if can_fallback:
+                            fallback_activated = True
+                            if self.circuit_breaker is not None:
+                                self.circuit_breaker.record_failure(
+                                    prov_name,
+                                    event.code,
+                                    model=prov_model,
+                                    http_status=event.http_status,
+                                )
+                            self._emit_telemetry(
+                                ProviderAttemptTelemetry(
+                                    provider=prov_name,
+                                    model=prov_model,
+                                    role=role,
+                                    turn_seq=turn_seq,
+                                    latency_ms=latency_ms,
+                                    outcome="fallback_triggered",
+                                    error_code=event.code,
+                                    http_status=event.http_status,
+                                    fallback_activated=True,
+                                    first_chunk_ms=first_chunk_ms,
+                                    chunks_received=chunks_received,
+                                    failure_phase=failure_phase,
+                                    timeout_seconds=timeout_seconds,
+                                )
+                            )
+                            # Safe pre-output fallback to next provider.
+                            break
+
+                        if emitted_text:
+                            if self.circuit_breaker is not None:
+                                self.circuit_breaker.record_failure(
+                                    prov_name,
+                                    event.code,
+                                    model=prov_model,
+                                    http_status=event.http_status,
+                                )
+                            self._emit_telemetry(
+                                ProviderAttemptTelemetry(
+                                    provider=prov_name,
+                                    model=prov_model,
+                                    role=role,
+                                    turn_seq=turn_seq,
+                                    latency_ms=latency_ms,
+                                    outcome="stream_interrupted",
+                                    error_code="PROVIDER_STREAM_INTERRUPTED",
+                                    http_status=event.http_status,
+                                    fallback_activated=fallback_activated,
+                                    first_chunk_ms=first_chunk_ms,
+                                    chunks_received=chunks_received,
+                                    failure_phase=failure_phase,
+                                    timeout_seconds=timeout_seconds,
+                                )
+                            )
+                            yield ProviderErrorEvent(
+                                provider=event.provider,
+                                code="PROVIDER_STREAM_INTERRUPTED",
+                                message="Assistant response stream was interrupted; please retry.",
+                                retryable=True,
+                                http_status=event.http_status,
+                            )
+                        else:
+                            if self.circuit_breaker is not None:
+                                self.circuit_breaker.record_failure(
+                                    prov_name,
+                                    event.code,
+                                    model=prov_model,
+                                    http_status=event.http_status,
+                                )
+                            self._emit_telemetry(
+                                ProviderAttemptTelemetry(
+                                    provider=prov_name,
+                                    model=prov_model,
+                                    role=role,
+                                    turn_seq=turn_seq,
+                                    latency_ms=latency_ms,
+                                    outcome="error",
+                                    error_code=event.code,
+                                    http_status=event.http_status,
+                                    fallback_activated=fallback_activated,
+                                    first_chunk_ms=first_chunk_ms,
+                                    chunks_received=chunks_received,
+                                    failure_phase=failure_phase,
+                                    timeout_seconds=timeout_seconds,
+                                )
+                            )
+                            yield event
+                        return
+
+                    yield event
+                else:
+                    # Stream completed normally without error event.
+                    if self.circuit_breaker is not None:
+                        self.circuit_breaker.record_success(prov_name, model=prov_model)
+                    latency_ms = int((time.monotonic() - started) * 1000)
+                    self._emit_telemetry(
+                        ProviderAttemptTelemetry(
+                            provider=prov_name,
+                            model=prov_model,
+                            role=role,
+                            turn_seq=turn_seq,
+                            latency_ms=latency_ms,
+                            outcome="completed",
+                            fallback_activated=fallback_activated,
+                            first_chunk_ms=first_chunk_ms,
+                            chunks_received=chunks_received,
+                            failure_phase=None,
+                            timeout_seconds=timeout_seconds,
+                        )
                     )
-                )
-                return
+                    return
+            finally:
+                if is_probe and self.circuit_breaker is not None:
+                    self.circuit_breaker.release_probe(prov_name, model=prov_model)

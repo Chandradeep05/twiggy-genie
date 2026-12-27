@@ -103,6 +103,9 @@ export interface OrderPreviewResponse {
   required_acknowledgements: OrderErrorCode[];
   price_drift_detected: boolean;
   cross_contamination_warning: boolean;
+  approval_channel?: string;
+  delivery_address?: string | null;
+  delivery_city?: string | null;
   warnings: string[];
   expires_at: string;
 }
@@ -249,6 +252,13 @@ export function isOrderPreviewResponse(value: unknown): value is OrderPreviewRes
     v.required_acknowledgements.every((c) => typeof c === "string" && ORDER_ERROR_CODES.has(c)) &&
     typeof v.price_drift_detected === "boolean" &&
     typeof v.cross_contamination_warning === "boolean" &&
+    (v.approval_channel === undefined || typeof v.approval_channel === "string") &&
+    (v.delivery_address === undefined ||
+      v.delivery_address === null ||
+      typeof v.delivery_address === "string") &&
+    (v.delivery_city === undefined ||
+      v.delivery_city === null ||
+      typeof v.delivery_city === "string") &&
     Array.isArray(v.warnings) &&
     v.warnings.every((w) => typeof w === "string") &&
     typeof v.expires_at === "string"

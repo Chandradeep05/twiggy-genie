@@ -15,6 +15,7 @@ from app.db.models import Conversation, ConversationMessage, Profile
 from app.schemas.cart import CartResponse
 
 DEFAULT_HISTORY_MAX_MESSAGES = 20
+DEFAULT_HISTORY_MAX_CHARS = 36_000
 
 _ERROR_MARKER_KEY = "__twiggy_is_error__"
 _PAYLOAD_DATA_KEY = "data"
@@ -118,15 +119,26 @@ def delete_conversation_owned(
     return True
 
 
+def _estimate_row_chars(row: ConversationMessage) -> int:
+    total = len(row.content or "")
+    if row.tool_payload is not None:
+        try:
+            total += len(json.dumps(row.tool_payload, ensure_ascii=False))
+        except TypeError:
+            total += 256
+    return total
+
+
 def select_turn_boundary_rows(
     rows: list[ConversationMessage],
     *,
     max_messages: int = DEFAULT_HISTORY_MAX_MESSAGES,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
 ) -> list[ConversationMessage]:
-    """Select most recent complete turns without splitting any turn_id group.
+    """Select most recent complete turns within message and char budgets without splitting turns.
 
-    If the single most recent turn exceeds ``max_messages``, keep that entire
-    turn intact so tool_call / tool_result pairs are never orphaned.
+    If the single most recent turn exceeds ``max_messages`` or ``max_chars``, keep
+    that entire turn intact so tool_call / tool_result pairs are never orphaned.
     """
     if not rows:
         return []
@@ -138,12 +150,18 @@ def select_turn_boundary_rows(
     ordered_turns = sorted(by_turn.values(), key=lambda group: group[0].seq)
     selected_turns: list[list[ConversationMessage]] = []
     running_count = 0
+    running_chars = 0
 
     for group in reversed(ordered_turns):
-        if selected_turns and running_count + len(group) > max_messages:
+        group_chars = sum(_estimate_row_chars(r) for r in group)
+        if selected_turns and (
+            running_count + len(group) > max_messages
+            or (max_chars > 0 and running_chars + group_chars > max_chars)
+        ):
             break
         selected_turns.append(group)
         running_count += len(group)
+        running_chars += group_chars
 
     selected_turns.reverse()
     out: list[ConversationMessage] = []
@@ -209,6 +227,7 @@ def load_turn_trimmed_history(
     conversation_id: uuid.UUID,
     *,
     max_messages: int = DEFAULT_HISTORY_MAX_MESSAGES,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
 ) -> list[ProviderMessage]:
     rows = list(
         db.execute(
@@ -219,7 +238,7 @@ def load_turn_trimmed_history(
         .scalars()
         .all()
     )
-    selected = select_turn_boundary_rows(rows, max_messages=max_messages)
+    selected = select_turn_boundary_rows(rows, max_messages=max_messages, max_chars=max_chars)
     return rows_to_provider_messages(selected)
 
 
@@ -271,10 +290,16 @@ def build_system_prompt(
         "substrings (e.g., 'chicken biryani', 'prawn curry', 'fried rice'); NEVER put meal-time "
         "words ('lunch', 'dinner'), generic adjectives ('light', 'spicy', 'healthy'), category "
         "words ('dessert' — use cuisine='Desserts'), or restaurant names in dish_query. "
-        "When the user names a specific restaurant, set restaurant_query rather than scanning "
-        "large pages. For explicit order requests with items or quantities, proceed from "
-        "search_restaurants (and paginated get_menu if needed) to add_to_cart(dish_id, ...) "
-        "and preview_order() rather than repeating identical searches.\n"
+        "When Persistent account profile has a city and the user asks what food or restaurants "
+        "are available, immediately call search_restaurants(city=profile.city, page=1) rather than "
+        "asking unnecessary pre-search questions. When the user asks for page 2 / next page / "
+        "more options, call search_restaurants or get_menu with incremented page while preserving "
+        "prior filters. When the user names a specific restaurant, set restaurant_query rather than "
+        "scanning large pages; if it returns empty and filter_explanations mentions another city, "
+        "tell the user which city that restaurant is in instead of guessing. For explicit order "
+        "requests with items or quantities, proceed from search_restaurants (and paginated "
+        "get_menu if needed) to add_to_cart(dish_id, ...) and preview_order() rather than repeating "
+        "identical searches.\n"
         "- Allergen & dietary safety (DEC-05 fail-closed): never claim, promise, or represent "
         "that any dish is allergen-free or guaranteed safe for an allergy when catalog allergen "
         "completeness or cross-contamination is unverified, and never treat an empty allergens "
