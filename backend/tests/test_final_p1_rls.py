@@ -55,7 +55,7 @@ def test_rls_migration_covers_all_required_tables_and_health_head():
     mig = _load_0007_module()
     assert mig.revision == "0007_enable_rls"
     assert mig.down_revision == "0006_p0_safety_and_approval"
-    assert health_module.EXPECTED_ALEMBIC_HEAD == "0007_enable_rls"
+    assert health_module.EXPECTED_ALEMBIC_HEAD == "0008_clarification_persistence"
 
     covered = set(mig.ALL_PUBLIC_TABLES)
     assert health_module.REQUIRED_PUBLIC_TABLES.issubset(covered)

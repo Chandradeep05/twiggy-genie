@@ -109,6 +109,7 @@ def acquire_turn_lease(
             select(Conversation)
             .where(Conversation.id == conversation_id, Conversation.user_id == user_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if conv is None:
             raise ConversationNotFoundError()
@@ -261,6 +262,7 @@ def append_fenced_message(
             select(Conversation)
             .where(Conversation.id == conversation_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if conv is None or conv.active_turn_id != turn_id:
             raise LeaseLostError()

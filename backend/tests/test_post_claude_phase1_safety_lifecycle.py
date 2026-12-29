@@ -194,9 +194,11 @@ def test_phase1_conversation_scope_isolated_across_conversations_and_retractable
             db.expire_all()
             prof = db.get(Profile, u.id)
             assert prof is not None and prof.diet == "nonveg" and prof.allergens == ["shellfish"]
-            cart_empty = view_cart(db, u.id)
-            assert cart_empty.cart_id is None
-            assert cart_empty.active_diet is None and cart_empty.active_allergens == []
+            cart_with_constraints = view_cart(db, u.id)
+            assert cart_with_constraints.cart_id is None
+            assert cart_with_constraints.version == 0
+            assert cart_with_constraints.active_diet == "veg"
+            assert cart_with_constraints.active_allergens == ["peanut"]
 
             # Conv A search enforces veg + peanut + persistent shellfish.
             sa = execute_genie_tool(
@@ -225,11 +227,7 @@ def test_phase1_conversation_scope_isolated_across_conversations_and_retractable
             )
             assert bad_add.is_error is True and bad_add.error_code == "ALLERGEN_CONFLICT"
 
-            # Rejected chat add_to_cart does NOT leak Conv A constraints into user-global cart or Conv B!
-            cart_still_empty = view_cart(db, u.id)
-            assert cart_still_empty.cart_id is None
-            assert cart_still_empty.active_diet is None and cart_still_empty.active_allergens == []
-
+            # Switching to Conv B STILL enforces authoritative Cart constraints declared in Conv A!
             sb = execute_genie_tool(
                 db,
                 user_id=u.id,
@@ -240,10 +238,10 @@ def test_phase1_conversation_scope_isolated_across_conversations_and_retractable
                 tool_name="search_restaurants",
                 arguments={"city": "P0City"},
             )
-            assert sb.payload["applied_diet"] == "nonveg"
-            assert sb.payload["applied_allergens"] == ["shellfish"]
+            assert sb.payload["applied_diet"] == "veg"
+            assert set(sb.payload["applied_allergens"]) == {"peanut", "shellfish"}
 
-            # Selective allergen removal on Conv A preserves persistent Profile shellfish + veg diet!
+            # Selective allergen removal on Conv A retracts 'peanut' from Cart & mirror while keeping Profile shellfish + veg!
             updated_conv = clear_conversation_safety_constraints(
                 db,
                 u.id,
@@ -301,7 +299,7 @@ def test_phase1_rest_inspection_retraction_promotion_and_cross_user_isolation(p0
             # Add D_P0_VER_DAIRY after user removes temporary 'dairy' from conversation & cart!
             _app, client = _build_test_client(factory, user_id=u_a.id)
 
-            # Rejected chat add_to_cart keeps constraints on Conv A without creating a cart row.
+            # Rejected chat add_to_cart preserves authoritative constraints on Cart & Conv mirror.
             summary_r = client.get(f"/api/restrictions?conversation_id={conv_a.id}")
             assert summary_r.status_code == 200
             body = summary_r.json()
@@ -309,8 +307,8 @@ def test_phase1_rest_inspection_retraction_promotion_and_cross_user_isolation(p0
             assert body["profile"]["allergens"] == ["shellfish"]
             assert body["conversation"]["constraint_diet"] == "veg"
             assert body["conversation"]["constraint_allergens"] == ["dairy"]
-            assert body["cart"]["active_diet"] is None
-            assert body["cart"]["active_allergens"] == []
+            assert body["cart"]["active_diet"] == "veg"
+            assert body["cart"]["active_allergens"] == ["dairy"]
             assert body["effective"]["diet"] == "veg"
             assert set(body["effective"]["allergens"]) == {"shellfish", "dairy"}
 
@@ -379,7 +377,7 @@ def test_phase1_rest_inspection_retraction_promotion_and_cross_user_isolation(p0
 
             # Explicit promote with allergens=[] must promote ONLY diet and leave temporary sesame intact!
             record_conversation_safety_constraints(
-                db, u_a.id, conv_a.id, allergens=["sesame"]
+                db, u_a.id, conv_a.id, diet="veg", allergens=["sesame"]
             )
             good_prom = client.post(
                 "/api/restrictions/promote",
@@ -395,6 +393,8 @@ def test_phase1_rest_inspection_retraction_promotion_and_cross_user_isolation(p0
             prom_body = good_prom.json()
             assert prom_body["profile"]["diet"] == "veg"
             assert prom_body["profile"]["allergens"] == ["shellfish"]
+            assert prom_body["restrictions"]["cart"]["active_diet"] is None
+            assert prom_body["restrictions"]["cart"]["active_allergens"] == ["sesame"]
             assert prom_body["restrictions"]["conversation"]["constraint_diet"] is None
             assert prom_body["restrictions"]["conversation"]["constraint_allergens"] == ["sesame"]
         finally:

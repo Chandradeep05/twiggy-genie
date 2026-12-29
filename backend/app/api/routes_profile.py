@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_jwt_only
 from app.db.session import get_db
+from app.services.cart_service import sync_safety_mirrors_after_profile_update
 from app.services.profile_service import (
     ProfileUpdateData,
     get_profile_for_user,
@@ -115,6 +116,7 @@ def update_profile(
             detail={"code": "VALIDATION_ERROR", "message": str(exc)},
         ) from exc
 
+    sync_safety_mirrors_after_profile_update(db, user.user_id)
     db.commit()
     db.refresh(profile)
     norm = normalize_user_allergens(profile.allergens)

@@ -13,7 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import AuthenticatedUser, get_current_user
+from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_jwt_only
 from app.db.session import get_db
 from app.schemas.cart import (
     CartClearRequest,
@@ -47,6 +47,7 @@ _CART_ERROR_STATUS_MAP: dict[CartErrorCode, int] = {
     "DIETARY_CONFLICT": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "ALLERGEN_CONFLICT": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "UNKNOWN_ALLERGEN_COVERAGE": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "AMBIGUOUS_SAFETY_CUE": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "INVALID_MUTATION": status.HTTP_422_UNPROCESSABLE_CONTENT,
 }
 
@@ -120,6 +121,14 @@ def delete_cart(
 ) -> CartResponse:
     """Clear all items and restaurant association from the authenticated user's cart."""
     try:
+        preserve_safety = (user.auth_method != "supabase_jwt") or user.is_eval
+        if preserve_safety:
+            return clear_cart(
+                db,
+                user.user_id,
+                payload,
+                preserve_safety_constraints=True,
+            )
         return clear_cart(db, user.user_id, payload)
     except CartServiceError as exc:
         raise _map_cart_error(exc) from exc
@@ -132,7 +141,7 @@ def delete_cart_restrictions(
     clear_diet: bool = Query(default=True),
     clear_allergens: bool = Query(default=True),
     allergen: Optional[list[str]] = Query(default=None),
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser = Depends(get_current_user_jwt_only),
     db: Session = Depends(get_db),
 ) -> CartResponse:
     """Explicitly retract temporary cart-scoped diet and/or allergen restrictions."""

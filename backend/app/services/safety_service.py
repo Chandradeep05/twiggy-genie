@@ -220,8 +220,74 @@ _SUFFIX_ALLERGEN_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shared third-party person nouns used identically across ordering-intent detection
+# and third-party clause isolation so role lists cannot drift out of sync.
+_THIRD_PARTY_PERSON_NOUNS: tuple[str, ...] = (
+    "roommate",
+    "roommates",
+    "friend",
+    "friends",
+    "partner",
+    "spouse",
+    "wife",
+    "husband",
+    "boyfriend",
+    "girlfriend",
+    "son",
+    "daughter",
+    "child",
+    "kid",
+    "kids",
+    "children",
+    "baby",
+    "mom",
+    "mother",
+    "dad",
+    "father",
+    "parent",
+    "parents",
+    "brother",
+    "sister",
+    "sibling",
+    "cousin",
+    "uncle",
+    "aunt",
+    "grandma",
+    "grandmother",
+    "grandpa",
+    "grandfather",
+    "co-worker",
+    "coworker",
+    "coworkers",
+    "colleague",
+    "colleagues",
+    "neighbor",
+    "neighbors",
+    "neighbour",
+    "neighbours",
+    "boss",
+    "guest",
+    "guests",
+    "client",
+    "family",
+    "teammate",
+    "manager",
+    "relative",
+)
+_THIRD_PARTY_NOUN_ALT = "|".join(re.escape(n) for n in _THIRD_PARTY_PERSON_NOUNS)
+_HINGLISH_THIRD_PARTY_NOUN_ALT = (
+    r"dost|friend|roommate|partner|spouse|wife|husband|bhai|brother|behen|sister|"
+    r"beta|son|beti|daughter|bacha|bachche|kids?|maa|mummy|papa|dad|parents?|family|"
+    r"cousin|guest|colleague|coworker|boss"
+)
+_THIRD_PARTY_SUBJECT_PHRASE = (
+    rf"(?:(?:my|our|the|a|an)\s+(?:{_THIRD_PARTY_NOUN_ALT})"
+    rf"|mer[aei]\s+(?:{_HINGLISH_THIRD_PARTY_NOUN_ALT})|someone|somebody)"
+)
+
 # Clause splitter: splits sentences, contrastive turns, and comma-separated new clauses
-# (including "No dairy, mild peanut allergy" and ", nor am I ...") WITHOUT breaking lists.
+# (including "No dairy, mild peanut allergy", ", nor am I ...", and ", and my friend ...")
+# WITHOUT breaking ordinary allergen lists like "dairy, and peanuts".
 _CLAUSE_SPLIT_RE = re.compile(
     r"[.;!?\n]+"
     r"|\s*(?:,\s*)?\b(?:but|however|although|though|yet|actually|instead|lekin)\b\s*"
@@ -231,6 +297,7 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"allergic\b|intolerant\b|celiac\b|lactose\b|ignore\b|"
     r"tell\s+me\s+(?:if|whether)\b|let\s+me\s+know\s+(?:if|whether)\b|check\s+(?:if|whether)\b|"
     r"also\s+(?:i\s+|i'?m\s+|allergic\b|cannot\b|can'?t\b|avoid\b)))"
+    rf"|,\s+\b(?:and|or)\s+(?=(?:i\s+|i'?m\s+|we\s+|he\b|he's\b|she\b|she's\b|they\b|they're\b|{_THIRD_PARTY_SUBJECT_PHRASE}\b))"
     r"|\s+\b(?:and|or)\s+(?=(?:i\s+|i'?m\s+|we\s+|my\s+)(?:am\b|have\b|do\b|don'?t\b|cannot\b|can'?t\b|avoid\b|must\b|need\b|never\b|eat\b|love\b|prefer\b)|(?:mujhe|mujhko|mere|meri|mera|hum|main|mai)\b)"
     r"|(?<=\bhai)\s+\b(?:aur|and)\b\s+"
     r"|(?<=\bhain)\s+\b(?:aur|and)\b\s+",
@@ -242,9 +309,17 @@ _EXCEPTION_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ORDERING_FOR_THIRD_PARTY_RE = re.compile(
+    rf"\b(?:order(?:ing)?|buy(?:ing)?|get(?:ting)?|cart|meal|dinner|lunch|breakfast|food|dish(?:es)?)\s+"
+    rf"for\s+(?:(?:me|myself|us|our\s+group)\s+(?:and|with)\s+)?"
+    rf"(?:{_THIRD_PARTY_SUBJECT_PHRASE}|him|her|them)\b"
+    rf"|\b(?:(?:mer[aei]\s+(?:{_HINGLISH_THIRD_PARTY_NOUN_ALT})\s+ke)|uske|unke)\s+liye\b[^.;!?\n]*\b(?:order|khana|meal|dinner|lunch|breakfast|food|dish(?:es)?)\b",
+    re.IGNORECASE,
+)
+
 _UNCERTAINTY_RE = re.compile(
-    r"\b(?:not\s+sure\s+(?:if|whether|about)|unsure\s+(?:if|whether|about)|"
-    r"don'?t\s+know\s+(?:if|whether|about)|wondering\s+(?:if|whether)|"
+    r"\b(?:not\s+sure\s+(?:if|whether|about|what|which)|unsure\s+(?:if|whether|about|what|which)|"
+    r"don'?t\s+know\s+(?:if|whether|about|what|which)|wondering\s+(?:if|whether)|"
     r"maybe|might\s+be|possibly|hypothetically)\b",
     re.IGNORECASE,
 )
@@ -267,33 +342,46 @@ _NEGATED_REPORT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_QUOTED_SPAN_RE = r"(?:\"[^\"]+\"|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))+'(?!\w))"
+
 _QUOTED_ATTRIBUTION_BEFORE_RE = re.compile(
-    r"\b(?:he|she|they|someone|somebody|the\s+menu|this\s+menu|menu|the\s+sign|the\s+label|"
-    r"a\s+friend|my\s+(?:friend|partner|spouse|wife|husband|brother|sister|roommate|"
-    r"son|daughter|doctor|physician|nutritionist|chef|server|waiter))\s+"
-    r"(?:said|says|asked|joked|claimed|wrote|reads?|states?|stated|told\s+\w+)\s*[,:]?\s*\"[^\"]+\"",
+    rf"\b(?:he|she|they|the\s+menu|this\s+menu|menu|the\s+sign|the\s+label|"
+    rf"{_THIRD_PARTY_SUBJECT_PHRASE}|"
+    rf"my\s+(?:doctor|physician|nutritionist|chef|server|waiter))"
+    rf"(?:,?\s+(?:who|that))?\s+"
+    rf"(?:said|says|asked|joked|claimed|wrote|reads?|states?|stated|told\s+\w+)\s*[,:]?\s*{_QUOTED_SPAN_RE}",
     re.IGNORECASE,
 )
 
 _QUOTED_ATTRIBUTION_AFTER_RE = re.compile(
-    r"\"[^\"]+\"\s*,?\s*(?:he|she|they|someone|somebody|a\s+friend|my\s+\w+)\s+"
+    rf"{_QUOTED_SPAN_RE}\s*,?\s*(?:he|she|they|{_THIRD_PARTY_SUBJECT_PHRASE})\s+"
     r"(?:said|says|asked|joked|claimed|wrote|replied|answered)\b",
     re.IGNORECASE,
 )
 
+_TP_ADVERB_OPT = r"(?:(?:also|actually|really|strictly|severely|mildly)\s+)?"
+_TP_VERB_ALT = (
+    r"(?:is|isn'?t|are|aren'?t|was|wasn'?t|were|weren'?t|has|hasn'?t|have|haven'?t|had|"
+    r"cannot|can'?t|can\s+not|do\s+not|don'?t|does\s+not|doesn'?t|never|must|"
+    r"needs?\s+to|avoids?|eats?|follows?|prefers?|gets?|reacts?(?:\s+badly)?|breaks?\s+out|suffers?)"
+)
+
 _THIRD_PARTY_CLAUSE_RE = re.compile(
-    r"\b(?:(?:for\s+)?(?:my\s+(?:roommate|friend|partner|spouse|wife|husband|boyfriend|girlfriend|"
-    r"son|daughter|child|kid|kids|children|baby|mom|mother|dad|father|parent|parents|"
-    r"brother|sister|sibling|cousin|uncle|aunt|grandma|grandmother|grandpa|grandfather|"
-    r"coworker|colleague|boss|guest|guests|client)|a\s+friend|someone|somebody)|"
-    r"(?:he|she|they))\s+"
-    r"(?:is|are|was|were|has|have|had|cannot|can'?t|can\s+not|do\s+not|don'?t|"
-    r"does\s+not|doesn'?t|never|must|needs?\s+to|avoids?|eats?|follows?|prefers?)\b[^,.;!?\n]*"
-    r"|\b(?:for\s+)?(?:mer[aei]\s+(?:dost|friend|roommate|partner|spouse|wife|husband|"
-    r"bhai|brother|behen|sister|beta|son|beti|daughter|bacha|bachche|kids?|maa|mummy|"
-    r"papa|dad|parents?|family|cousin|guest)|"
+    rf"\b(?:(?:for\s+)?{_THIRD_PARTY_SUBJECT_PHRASE}"
+    rf"(?:(?:,?\s+(?:who|that))(?:'s\b|'ve\b|'d\b|\s+{_TP_ADVERB_OPT}{_TP_VERB_ALT}\b)"
+    rf"|\s+{_TP_ADVERB_OPT}{_TP_VERB_ALT}\b)"
+    rf"|(?:he|she|they)(?:'s|'re|'ve|'d)\b"
+    rf"|(?:he|she|they)\s+{_TP_ADVERB_OPT}{_TP_VERB_ALT}\b)[^.;!?\n]*"
+    rf"|\b(?:for\s+)?(?:mer[aei]\s+(?:{_HINGLISH_THIRD_PARTY_NOUN_ALT})|"
     r"usko|unko|usey|unhe|unhein|usse)(?:\s+(?:ko|ke\s+liye|ki))?\b"
-    r"(?:(?!\b(?:aur|and|lekin)\s+(?:mujhe|mujhko|mere|meri|mera|hum|main|mai|i|we)\b)[^,.;!?\n])*",
+    r"(?:(?!\b(?:aur|and|lekin)\s+(?:mujhe|mujhko|mere|meri|mera|hum|main|mai|i|we)\b)[^.;!?\n])*",
+    re.IGNORECASE,
+)
+
+_TP_CONTINUATION_PREDICATE_RE = re.compile(
+    rf"^{_TP_ADVERB_OPT}(?:is|isn'?t|are|aren'?t|was|wasn'?t|were|weren'?t|has|hasn'?t|"
+    r"have|haven'?t|had|cannot|can'?t|can\s+not|does\s+not|doesn'?t|avoids?|eats?|prefers?|"
+    r"gets?|reacts?(?:\s+badly)?|breaks?\s+out|suffers?)\b",
     re.IGNORECASE,
 )
 
@@ -308,7 +396,7 @@ _QUESTION_START_RE = re.compile(
 
 _REPORTED_QUESTION_RE = re.compile(
     r"\b(?:asked|wondered|wondering)\s+(?:me\s+)?(?:if|whether)\b"
-    r"|\basked\s+\"[^\"]+\"",
+    rf"|\basked\s+{_QUOTED_SPAN_RE}",
     re.IGNORECASE,
 )
 
@@ -344,7 +432,8 @@ _NEGATED_ALLERGY_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        rf"\b(?:not|never(?:\s+been)?|no\s+longer)\s+(?:really\s+|actually\s+)?(?:allergic|intolerant|sensitive)\s+to:?\s+"
+        rf"\b(?:not|never(?:\s+been)?|no\s+longer|isn'?t|aren'?t|wasn'?t|weren'?t|hasn'?t\s+been|haven'?t\s+been)\s+"
+        rf"(?:really\s+|actually\s+)?(?:allergic|intolerant|sensitive)\s+to:?\s+"
         rf"(?:[a-z0-9\-/ ]+(?:,\s*(?:and\s+|or\s+)?(?:any\s+)?(?:{_KNOWN_TERM_ALT}|{_UNSUP_TERM_ALT})\b)*)",
         re.IGNORECASE,
     ),
@@ -362,11 +451,26 @@ _NEGATED_ALLERGY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         rf"(?:\b(?:mujhe|mujhko|hum|hume|hame|hamein|mai|main|me)\s+)?"
         rf"(?:{_ANY_LIST_ITEM_RE}(?:\s*(?:,|/|\band\b|\bor\b|\baur\b)\s*{_ANY_LIST_ITEM_RE})*"
-        rf"|[a-z0-9\-]+)(?:\s+(?:se|ki|ka|ke|khane\s+se|peene\s+se|koi))*\s+"
-        rf"\b(?:allerg(?:y|ies)|intoleran\w*|dikkat|problem|khujli|sujan|soojan)\b"
-        rf"(?:\s+bilkul)?\s+(?:nahi+|nahin|nhi)(?:\s+hai|\s+hain|\s+hota|\s+hoti)?\b",
+        rf"|[a-z0-9\-]+)(?:\s+(?:se|ki|ka|ke|khaa?ne\s+se|pii?ne\s+se))*\s+"
+        rf"(?:(?:meri|mera|mere|koi)\s+)*"
+        rf"\b(?:allerg(?:y|ies)|intoleran\w*|dikkat|problem|pareshani|tabiyat\s+kharab|tabeeyat\s+kharab|hospital(?:\s+(?:jaa?na|admit|bhar?ti))?|khujli|sujan|soojan)\b"
+        rf"(?:\s+bilkul)?\s+(?:nahi+|nahin|nhi)(?:\s+hai|\s+hain|\s+hota|\s+hoti|\s+padta|\s+padti)?\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:nahi+|nahin|nhi)\s+(?:hai|hain|hota|hoti)\s+allerg(?:y|ies)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPLICIT_NO_ALLERGY_RE = re.compile(
+    r"\b(?:no\s+(?:food\s+)?allerg(?:y|ies)|"
+    r"don'?t\s+have\s+any\s+(?:food\s+)?allerg(?:y|ies)|"
+    r"do\s+not\s+have\s+any\s+(?:food\s+)?allerg(?:y|ies)|"
+    r"not\s+an\s+allerg(?:y|ic)|not\s+allergic\s+to\s+anything|"
+    r"mujhe\s+koi\s+allerg(?:y|ies)\s+(?:nahi+|nahin|nhi)\s+hai|"
+    r"just\s+(?:a\s+)?(?:mild\s+)?(?:taste|spice)\s+preference)\b",
+    re.IGNORECASE,
 )
 
 _REMOVAL_REQUEST_RE = re.compile(
@@ -438,7 +542,7 @@ _DIRECT_NO_LIST_RE = re.compile(
 )
 
 _SUFFIX_TRIGGER_RE = re.compile(
-    rf"\b(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s*(?:[- ]|\s+(?:se|khane\s+se|ki)\s+)?(?P<kind>allerg\w*|intoleran\w*|sensitiv\w*|free)\b",
+    rf"\b(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s*(?:[- ]|\s+(?:se|khaa?ne\s+se|ki)\s+)?(?P<kind>allerg\w*|intoleran\w*|sensitiv\w*|free)\b",
     re.IGNORECASE,
 )
 
@@ -453,24 +557,47 @@ _SYMPTOM_WORDS = (
 _SYMPTOM_CAUSE_RE = re.compile(
     rf"\b(?:(?:eating|having)\s+)?(?P<items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
     rf"(?:give|gives|make|makes|cause|causes|trigger|triggers|brings?\s+on)\s+(?:(?:me|my)\s+)?{_SYMPTOM_WORDS}\b"
-    rf"|\b(?:i\s+|i'?ll\s+)?(?:get|have|experience|suffer\s+from|break\s+out\s+in)\s+{_SYMPTOM_WORDS}\s+"
+    rf"|\b(?:(?:eating|having)\s+)?(?P<l_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
+    rf"(?:can|could|will|would|might)\s+(?:kill|hospitalize)\s+(?:me|someone\s+like\s+me)\b"
+    rf"|\b(?:(?:eating|having)\s+)?(?P<l2_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
+    rf"(?:can|could|will|would|might)\s+(?:send|put|land)\s+(?:me|someone\s+like\s+me)\s+(?:to|in|into)\s+(?:the\s+)?(?:hospital|er|emergency(?:\s+room)?)\b"
+    rf"|\b(?:(?:eating|having)\s+)?(?P<f_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+"
+    rf"(?:(?:is|are|can\s+be|could\s+be|would\s+be)\s+)?(?:fatal|deadly|life[- ]threatening)\s+(?:to|for)\s+me\b"
+    rf"|\b(?:i\s+|i'?ll\s+)?(?:get|gets|have|has|experience|experiences|suffer\s+from|suffers\s+from|break\s+out\s+in|breaks\s+out\s+in)\s+{_SYMPTOM_WORDS}\s+"
     rf"(?:from|when\s+(?:i\s+)?eat(?:ing)?|after\s+(?:eating|having)|if\s+i\s+eat)\s+(?P<r_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\b"
-    rf"|\b(?:(?:eating|having)\s+)?(?P<h_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+(?:se|khane\s+se|peene\s+se)\s+[^,.;!?\n]{{0,40}}?{_SYMPTOM_WORDS}\b"
-    rf"|\b{_SYMPTOM_WORDS}\s+(?:hot[ia]\s+hai|hote\s+hain)\s+(?:when\s+i\s+eat\s+|from\s+)?(?P<t_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})(?:\s+khane\s+se|\s+se)?\b",
+    rf"|\b(?:(?:eating|having)\s+)?(?P<h_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+(?:se|khaa?ne\s+se|pii?ne\s+se)\s+[^,.;!?\n]{{0,40}}?{_SYMPTOM_WORDS}\b"
+    rf"|\b(?:(?:eating|having)\s+)?(?P<hh_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})\s+(?:se|khaa?ne\s+se|pii?ne\s+se)\s+[^,.;!?\n]{{0,40}}?\b(?:hospital(?:\s+(?:jaa?na|admit|bhar?ti))?|emergency)\b"
+    rf"|\b{_SYMPTOM_WORDS}\s+(?:hot[ia]\s+hai|hote\s+hain)\s+(?:when\s+i\s+eat\s+|from\s+)?(?P<t_items>{_SUFFIX_ALLERGEN_LIST_RE.pattern})(?:\s+khaa?ne\s+se|\s+se)?\b",
     re.IGNORECASE,
 )
 
 _NEGATED_SYMPTOM_RE = re.compile(
-    rf"\b(?:do\s+not|don'?t|doesn'?t|does\s+not|never)\s+"
-    rf"(?:get|have|experience|suffer\s+from|break\s+out\s+in|give|make|cause|trigger)\b"
-    rf"[^,.;!?\n]{{0,60}}?{_SYMPTOM_WORDS}\b"
+    rf"\b(?:do\s+not|don'?t|doesn'?t|does\s+not|won'?t|will\s+not|cannot|can'?t|never)\s+"
+    rf"(?:get|have|experience|suffer\s+from|break\s+out\s+in|give|make|cause|trigger|kill|hospitalize|(?:send|put|land)\s+me\s+(?:to|in|into)\s+(?:the\s+)?hospital)\b"
+    rf"[^,.;!?\n]{{0,60}}?(?:{_SYMPTOM_WORDS}|kill\s+me|hospitalize\s+me|hospital)\b"
     rf"(?:\s+(?:from|when\s+(?:i\s+)?eat(?:ing)?|after\s+(?:eating|having)|if\s+i\s+eat)\s+{_SUFFIX_ALLERGEN_LIST_RE.pattern}\b)?",
+    re.IGNORECASE,
+)
+
+_NEGATED_HAZARD_RE = re.compile(
+    r"\b(?:not|never|isn'?t|aren'?t|won'?t\s+be|cannot\s+be|can'?t\s+be)\s+"
+    r"(?:fatal|deadly|life[- ]threatening)\b",
     re.IGNORECASE,
 )
 
 _AMBIGUOUS_SAFETY_CUE_RE = re.compile(
     r"\b(?:allerg(?:y|ies|ic)|intoleran\w*|anaphylax\w*|hives|"
+    r"life[- ]threatening|fatal|deadly|hospitaliz\w*|send\s+me\s+to\s+(?:the\s+)?hospital|"
+    r"(?:mild|severe|bad|adverse|allergic)\s+reactions?|reacts?\s+badly|"
+    r"(?:do\s+not|don'?t|doesn'?t|does\s+not|won'?t|never)\s+(?:think\s+[^,.;!?\n]{0,40}?)?suits?\s+(?:me|my\s+stomach)|"
+    r"(?:doesn'?t|does\s+not|don'?t|do\s+not)\s+sit\s+well\s+with\s+me|"
     r"throat\s+(?:tightness|itching|swelling|swell\w*|feel\w*\s+weird|clos\w*)|"
+    r"tabiyat\s+kharab|tabeeyat\s+kharab|sehat\s+kharab|"
+    r"dikkat\s+(?:hot[ia]|hai|ho)|pareshani\s+(?:hot[ia]|hai|ho)|"
+    r"bother\s+(?:me|my\s+stomach)|"
+    r"makes?\s+me\s+(?:sick|ill|unwell)|"
+    r"feel(?:s|ing)?\s+(?:sick|ill|unwell|weird)(?:\s+from|\s+after|\s+when)?|"
+    r"stomach\s+(?:ache|pain|upset)|pet\s+(?:kharab|dard)|"
     r"sujan|soojan|khujli|ultee|ulti)\b",
     re.IGNORECASE,
 )
@@ -732,6 +859,10 @@ class ParsedConstraints:
     unsupported_allergens: tuple[str, ...] = ()
     needs_clarification: bool = False
     clarification_reason: str | None = None
+    clarification_kind: str | None = None
+    clarification_candidates: tuple[str, ...] = ()
+    negated_allergens: tuple[str, ...] = ()
+    explicit_no_allergy_declaration: bool = False
 
     @property
     def all_allergens(self) -> list[str]:
@@ -741,6 +872,22 @@ class ParsedConstraints:
             list(self.avoidances),
             list(self.unsupported_allergens),
         )
+
+
+def _extract_candidate_allergens_from_clause(clause: str) -> list[str]:
+    """Identify any known canonical/unsupported allergen terms mentioned inside an ambiguous clause."""
+    lowered = re.sub(r"\s+", " ", clause.lower().replace("-", " "))
+    found: list[str] = []
+    for term, canonical in _ALLERGEN_TERM_MAP:
+        pat = re.compile(rf"\b{re.escape(term.replace('-', ' '))}\b")
+        if pat.search(lowered):
+            if canonical not in found:
+                found.append(canonical)
+            lowered = pat.sub(" ", lowered)
+    for unsup in sorted(_KNOWN_UNSUPPORTED_ALLERGENS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(unsup)}\b", lowered) and unsup not in found:
+            found.append(unsup)
+    return found
 
 
 def _classify_list_item(
@@ -871,10 +1018,11 @@ def _extract_from_affirmative_segment(
     ):
         cleaned = pat.sub(" , ", cleaned)
 
-    # 2. Strip negated allergy/intolerance/avoidance/symptom spans and explicit removal commands.
+    # 2. Strip negated allergy/intolerance/avoidance/symptom/hazard spans and explicit removal commands.
     for neg_pat in _NEGATED_ALLERGY_PATTERNS:
         cleaned = neg_pat.sub(" , ", cleaned)
     cleaned = _NEGATED_SYMPTOM_RE.sub(" , ", cleaned)
+    cleaned = _NEGATED_HAZARD_RE.sub(" , ", cleaned)
     cleaned = _REMOVAL_REQUEST_RE.sub(" , ", cleaned)
 
     # 3. Strip negated diet spans (including "not non-vegetarian" so double negative is neutral).
@@ -895,13 +1043,17 @@ def _extract_from_affirmative_segment(
     if re.search(r"\bceliac\b", cleaned, re.IGNORECASE):
         intolerances.append("gluten")
 
-    # 6.5. Extract explicit symptom-based allergy triggers ("peanuts give me hives", "peanuts make my throat swell shut", "I get hives from shellfish", "moongfali se khujli")
+    # 6.5. Extract explicit symptom/hazard-based allergy triggers ("peanuts give me hives", "peanuts make my throat swell shut", "groundnuts can kill me", "I get hives from shellfish", "moongfali se khujli")
     #      before prefix triggers, and mask matched symptom phrases cleanly.
     for m_sym in _SYMPTOM_CAUSE_RE.finditer(cleaned):
         raw_items = (
             m_sym.group("items")
+            or m_sym.group("l_items")
+            or m_sym.group("l2_items")
+            or m_sym.group("f_items")
             or m_sym.group("r_items")
             or m_sym.group("h_items")
+            or m_sym.group("hh_items")
             or m_sym.group("t_items")
             or ""
         )
@@ -1004,6 +1156,30 @@ def _dedupe_preserve(items: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _strip_allergy_negations_for_cue_check(seg: str) -> tuple[str, list[str]]:
+    """Strip neither-nor and explicit allergy/symptom/hazard negations, returning negated candidates."""
+    cleaned = seg
+    negated: list[str] = []
+    for pat in (
+        _NEITHER_NOR_ALLERGY_RE,
+        _NEITHER_NOR_AFTER_VERB_RE,
+        _NEITHER_NOR_HAVE_RE,
+        _NEITHER_NOR_DIET_RE,
+    ):
+        for m in pat.finditer(cleaned):
+            negated.extend(_extract_candidate_allergens_from_clause(m.group(0)))
+        cleaned = pat.sub(" , ", cleaned)
+    for neg_pat in _NEGATED_ALLERGY_PATTERNS:
+        for m in neg_pat.finditer(cleaned):
+            negated.extend(_extract_candidate_allergens_from_clause(m.group(0)))
+        cleaned = neg_pat.sub(" , ", cleaned)
+    for pat in (_NEGATED_SYMPTOM_RE, _NEGATED_HAZARD_RE, _REMOVAL_REQUEST_RE):
+        for m in pat.finditer(cleaned):
+            negated.extend(_extract_candidate_allergens_from_clause(m.group(0)))
+        cleaned = pat.sub(" , ", cleaned)
+    return cleaned, negated
+
+
 def parse_constraints_from_text(text: str) -> ParsedConstraints:
     """Parse explicit constraints into structured diet, allergy, intolerance, and avoidance roles.
 
@@ -1026,35 +1202,70 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
     avoidances: list[str] = []
     unsupported: list[str] = []
     clarification_reasons: list[str] = []
+    clarification_kinds: list[str] = []
+    clarification_candidates: list[str] = []
+    negated_allergens: list[str] = []
+    saw_explicit_no_allergy_clause = False
+
+    normalized = _QUOTED_ATTRIBUTION_BEFORE_RE.sub(" ", normalized)
+    normalized = _QUOTED_ATTRIBUTION_AFTER_RE.sub(" ", normalized)
 
     cursor = 0
-    raw_segments: list[tuple[str, bool]] = []
+    raw_segments: list[tuple[str, bool, bool]] = []
     for sep in _CLAUSE_SPLIT_RE.finditer(normalized):
         seg = normalized[cursor : sep.start()]
         if seg.strip():
-            raw_segments.append((seg, "?" in sep.group(0)))
+            raw_segments.append((seg, "?" in sep.group(0), any(c in sep.group(0) for c in ".;!?\n")))
         cursor = sep.end()
     tail_seg = normalized[cursor:]
     if tail_seg.strip():
-        raw_segments.append((tail_seg, False))
+        raw_segments.append((tail_seg, False, True))
 
-    for seg, had_qmark in raw_segments:
-        # Strip quoted third-party/menu speech and unquoted third-party restriction clauses.
-        seg = _QUOTED_ATTRIBUTION_BEFORE_RE.sub(" ", seg)
-        seg = _QUOTED_ATTRIBUTION_AFTER_RE.sub(" ", seg)
-        seg = _THIRD_PARTY_CLAUSE_RE.sub(" ", seg).strip()
+    ordering_for_third_party = bool(_ORDERING_FOR_THIRD_PARTY_RE.search(normalized))
+    prev_was_third_party_clause = False
+
+    for seg, had_qmark, ends_sentence in raw_segments:
+        # Strip unquoted third-party restriction clauses (attributed quotes were stripped pre-split).
+        third_party_matches = [m.group(0) for m in _THIRD_PARTY_CLAUSE_RE.finditer(seg)]
+        seg_without_tp = _THIRD_PARTY_CLAUSE_RE.sub(" ", seg).strip()
+        if not third_party_matches and prev_was_third_party_clause and _TP_CONTINUATION_PREDICATE_RE.match(seg.strip()):
+            third_party_matches = [seg.strip()]
+            seg_without_tp = ""
+        if third_party_matches and ordering_for_third_party:
+            tp_text = " ".join(third_party_matches)
+            # Parse the third-party clause with full negation/exception awareness so
+            # negated statements ("who is not allergic to dairy") do not raise false clarifications.
+            tp_exc = _EXCEPTION_SPLIT_RE.search(tp_text)
+            if tp_exc:
+                tp_prefix = tp_text[: tp_exc.start()].strip()
+                tp_tail = tp_text[tp_exc.end() :].strip()
+                _, tp_p_al, tp_p_it, tp_p_av, tp_p_un = _extract_from_affirmative_segment(tp_prefix)
+                _, tp_t_al, tp_t_it, tp_t_av, tp_t_un = _extract_from_affirmative_segment(
+                    tp_tail, force_allergy_list=not bool(_TRIGGER_RE.search(tp_tail))
+                )
+                tp_cands = merge_allergens(tp_p_al, tp_p_it, tp_p_av, tp_p_un, tp_t_al, tp_t_it, tp_t_av, tp_t_un)
+            else:
+                _, tp_al, tp_it, tp_av, tp_un = _extract_from_affirmative_segment(tp_text)
+                tp_cands = merge_allergens(tp_al, tp_it, tp_av, tp_un)
+            if tp_cands:
+                clarification_reasons.append(
+                    "Third-party food safety restriction mentioned while ordering; clarify whether it applies to this order."
+                )
+                clarification_kinds.append("third_party_scope")
+                clarification_candidates.extend(tp_cands)
+        prev_was_third_party_clause = bool(third_party_matches) and not ends_sentence
+        seg = seg_without_tp
         if not seg:
             continue
         if _UNCERTAINTY_RE.search(seg):
-            cue_cleaned = seg
-            for neg_pat in _NEGATED_ALLERGY_PATTERNS:
-                cue_cleaned = neg_pat.sub(" , ", cue_cleaned)
-            cue_cleaned = _NEGATED_SYMPTOM_RE.sub(" , ", cue_cleaned)
-            cue_cleaned = _REMOVAL_REQUEST_RE.sub(" , ", cue_cleaned)
+            cue_cleaned, neg_found = _strip_allergy_negations_for_cue_check(seg)
+            negated_allergens.extend(neg_found)
             if _AMBIGUOUS_SAFETY_CUE_RE.search(cue_cleaned):
                 clarification_reasons.append(
                     "Uncertain allergy or dietary sensitivity statement detected."
                 )
+                clarification_kinds.append("uncertain_allergy")
+                clarification_candidates.extend(_extract_candidate_allergens_from_clause(cue_cleaned))
             continue
         if (
             _HYPOTHETICAL_RE.search(seg)
@@ -1064,6 +1275,8 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
             or _NOR_CONTINUATION_RE.search(seg)
             or _is_question_clause(seg, had_qmark)
         ):
+            _, neg_found = _strip_allergy_negations_for_cue_check(seg)
+            negated_allergens.extend(neg_found)
             continue
 
         exc_match = _EXCEPTION_SPLIT_RE.search(seg)
@@ -1098,6 +1311,9 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
                 unsupported.extend(un)
             continue
 
+        _, neg_found = _strip_allergy_negations_for_cue_check(seg)
+        negated_allergens.extend(neg_found)
+
         d, al, it, av, un = _extract_from_affirmative_segment(seg)
         found_diets.extend(d)
         allergies.extend(al)
@@ -1105,16 +1321,24 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
         avoidances.extend(av)
         unsupported.extend(un)
         if not (al or it or av or un):
-            cue_check = seg
-            for neg_pat in _NEGATED_ALLERGY_PATTERNS:
-                cue_check = neg_pat.sub(" , ", cue_check)
-            cue_check = _NEGATED_SYMPTOM_RE.sub(" , ", cue_check)
-            cue_check = _REMOVAL_REQUEST_RE.sub(" , ", cue_check)
+            if _EXPLICIT_NO_ALLERGY_RE.search(seg):
+                saw_explicit_no_allergy_clause = True
+            cue_check, _ = _strip_allergy_negations_for_cue_check(seg)
             if _AMBIGUOUS_SAFETY_CUE_RE.search(cue_check):
-                clarification_reasons.append(
-                    "Allergy or reaction cue detected without an identifiable allergen."
-                )
+                cands = _extract_candidate_allergens_from_clause(cue_check)
+                if re.search(r"\b(?:life[- ]threatening|fatal|deadly)\b", cue_check, re.IGNORECASE) and not cands:
+                    clarification_kinds.append("unspecified_hazard")
+                    clarification_reasons.append(
+                        "Unspecified severe food-safety hazard detected without an identifiable allergen."
+                    )
+                else:
+                    clarification_kinds.append("ambiguous_reaction")
+                    clarification_reasons.append(
+                        "Ambiguous allergy or sensitivity cue detected without a confirmed restriction."
+                    )
+                clarification_candidates.extend(cands)
 
+    all_confirmed = bool(allergies or intolerances or avoidances or unsupported)
     return ParsedConstraints(
         diet=merge_strictest_diet(*found_diets),
         allergies=_dedupe_preserve(allergies),
@@ -1123,6 +1347,122 @@ def parse_constraints_from_text(text: str) -> ParsedConstraints:
         unsupported_allergens=_dedupe_preserve(unsupported),
         needs_clarification=bool(clarification_reasons),
         clarification_reason=clarification_reasons[0] if clarification_reasons else None,
+        clarification_kind=clarification_kinds[0] if clarification_kinds else None,
+        clarification_candidates=_dedupe_preserve(clarification_candidates),
+        negated_allergens=_dedupe_preserve(negated_allergens),
+        explicit_no_allergy_declaration=saw_explicit_no_allergy_clause and not all_confirmed,
+    )
+
+
+_AFFIRMATIVE_CLARIFY_RESTRICTION_RE = re.compile(
+    rf"^\s*(?:yes|yeah|yep|haan+|ha|ji|correct|right|true)\b"
+    rf"|\b(?:it\s+is|yes,?\s*it'?s|haan\s+ye)\s+(?:an?\s+)?(?:allerg\w*|intoleran\w*|restriction)\b"
+    rf"|\b(?:apply|include|enforce|use|keep)\s+(?:it|that|this|them|the\s+(?:allerg\w*|restriction\w*)|{_ANY_LIST_ITEM_RE})?\s*(?:to\s+(?:this\s+|the\s+)?order|for\s+(?:this\s+|the\s+)?order|safe)\b",
+    re.IGNORECASE,
+)
+
+_THIRD_PARTY_SELF_ONLY_RE = re.compile(
+    r"\b(?:only\s+for\s+me|just\s+for\s+me|ordering\s+for\s+myself|not\s+for\s+(?:him|her|them|my\s+\w+)|"
+    r"(?:don'?t|do\s+not)\s+apply\s+(?:their|his|her|my\s+\w+'?s)\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ClarificationResolutionDecision:
+    action: Literal["keep_pending", "confirm_restriction", "dismiss", "partial_update"]
+    diet: str | None = None
+    allergens: tuple[str, ...] = ()
+    remaining_candidates: tuple[str, ...] = ()
+
+
+def _decision_from_allergen_coverage(
+    candidates: tuple[str, ...],
+    confirmed: list[str] | tuple[str, ...],
+    negated: tuple[str, ...],
+    diet: str | None,
+) -> ClarificationResolutionDecision:
+    """Resolve full vs. partial allergen confirmation/negation uniformly across clarification kinds."""
+    conf_tuple = tuple(merge_allergens(confirmed))
+    addressed = set(conf_tuple) | set(negated)
+    remaining = tuple(c for c in candidates if c not in addressed)
+    if conf_tuple:
+        if not candidates or (not remaining and not (negated and candidates)):
+            return ClarificationResolutionDecision(
+                action="confirm_restriction",
+                diet=diet,
+                allergens=conf_tuple,
+            )
+        return ClarificationResolutionDecision(
+            action="partial_update",
+            diet=diet,
+            allergens=conf_tuple,
+            remaining_candidates=remaining,
+        )
+    if candidates and negated:
+        if not remaining:
+            return ClarificationResolutionDecision(action="dismiss", diet=diet)
+        if len(remaining) < len(candidates):
+            return ClarificationResolutionDecision(
+                action="partial_update",
+                diet=diet,
+                allergens=(),
+                remaining_candidates=remaining,
+            )
+    return ClarificationResolutionDecision(action="keep_pending", diet=diet)
+
+
+def evaluate_clarification_resolution(
+    text: str,
+    parsed: ParsedConstraints,
+    pending: dict[str, Any],
+) -> ClarificationResolutionDecision:
+    """Decide whether ``text`` explicitly resolves, partially updates, or preserves pending clarification."""
+    if not text or not text.strip():
+        return ClarificationResolutionDecision(action="keep_pending")
+    if parsed.needs_clarification:
+        return ClarificationResolutionDecision(action="keep_pending")
+
+    kind = str(pending.get("kind") or "ambiguous_reaction")
+    raw_cands = pending.get("candidate_allergens") or []
+    candidates = _dedupe_preserve([str(c) for c in raw_cands if isinstance(c, str) and c.strip()])
+    normalized = _normalize_safety_text(text)
+
+    if kind == "unspecified_hazard":
+        if parsed.all_allergens:
+            return _decision_from_allergen_coverage(
+                candidates, parsed.all_allergens, parsed.negated_allergens, parsed.diet
+            )
+        if parsed.explicit_no_allergy_declaration:
+            return ClarificationResolutionDecision(action="dismiss", diet=parsed.diet)
+        return ClarificationResolutionDecision(action="keep_pending", diet=parsed.diet)
+
+    if parsed.all_allergens:
+        return _decision_from_allergen_coverage(
+            candidates, parsed.all_allergens, parsed.negated_allergens, parsed.diet
+        )
+
+    if candidates and _AFFIRMATIVE_CLARIFY_RESTRICTION_RE.search(normalized):
+        cue_clean, _ = _strip_allergy_negations_for_cue_check(normalized)
+        named = [c for c in _extract_candidate_allergens_from_clause(cue_clean) if c in candidates]
+        if named and set(named) < set(candidates):
+            return _decision_from_allergen_coverage(
+                candidates, named, parsed.negated_allergens, parsed.diet
+            )
+        return ClarificationResolutionDecision(
+            action="confirm_restriction",
+            diet=parsed.diet,
+            allergens=candidates,
+        )
+
+    if (
+        (kind == "third_party_scope" and _THIRD_PARTY_SELF_ONLY_RE.search(normalized))
+        or parsed.explicit_no_allergy_declaration
+    ):
+        return ClarificationResolutionDecision(action="dismiss", diet=parsed.diet)
+
+    return _decision_from_allergen_coverage(
+        candidates, (), parsed.negated_allergens, parsed.diet
     )
 
 

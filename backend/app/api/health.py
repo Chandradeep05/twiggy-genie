@@ -20,7 +20,7 @@ router = APIRouter(tags=["health"])
 DatabaseStatus = Literal["ok", "unconfigured", "unavailable"]
 SchemaStatus = Literal["ok", "behind", "mismatch", "missing", "unknown"]
 
-EXPECTED_ALEMBIC_HEAD = "0007_enable_rls"
+EXPECTED_ALEMBIC_HEAD = "0008_clarification_persistence"
 REQUIRED_PUBLIC_TABLES: frozenset[str] = frozenset(
     {
         "alembic_version",
@@ -105,6 +105,7 @@ def check_database_readiness(dsn: str, timeout_seconds: int = 3) -> tuple[bool, 
                     "0004_phase4_retention",
                     "0005_phase6_conversations",
                     "0006_p0_safety_and_approval",
+                    "0007_enable_rls",
                 ):
                     logger.warning("schema_readiness_behind")
                     return True, "behind"

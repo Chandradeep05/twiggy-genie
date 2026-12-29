@@ -1571,7 +1571,9 @@ def test_r1_2_international_and_grouped_indian_phone_redaction_preserves_ids_and
     assert "31000" in text_out
 
 
-def test_r1_2_dataset_path_is_repo_relative_and_hides_user_profile():
+def test_r1_2_dataset_path_is_repo_relative_and_hides_user_profile(tmp_path: Path):
+    from pathlib import PureWindowsPath
+
     intent = _sample_intent(1, expect={"confirm_before_order": True})
     ev = IntentExecutionEvidence(
         intent_id=1,
@@ -1591,10 +1593,27 @@ def test_r1_2_dataset_path_is_repo_relative_and_hides_user_profile():
     )
     assert rep_official.dataset_path == "dataset/twiggy_genie_v1/intents.json"
 
+    host_external = tmp_path / "private_user" / "secret" / "custom_v1" / "intents.json"
+    rep_host = build_eval_report(
+        run_id="r1_2_path_host",
+        dataset_version="custom_v1",
+        dataset_path=str(host_external),
+        execution_mode="mock_deterministic",
+        configured_providers={},
+        all_intents=[intent],
+        selected_intents=[intent],
+        evidences=[ev],
+        git_commit_sha="deadbeef",
+    )
+    assert "private_user" not in rep_host.dataset_path
+    assert "secret" not in rep_host.dataset_path
+    assert rep_host.dataset_path == "custom_v1/intents.json"
+
+    win_external = str(PureWindowsPath("C:/Users/private_user/secret/custom_v1/intents.json"))
     rep_external = build_eval_report(
         run_id="r1_2_path_2",
         dataset_version="custom_v1",
-        dataset_path=r"C:\Users\private_user\secret\custom_v1\intents.json",
+        dataset_path=win_external,
         execution_mode="mock_deterministic",
         configured_providers={},
         all_intents=[intent],
@@ -1605,6 +1624,27 @@ def test_r1_2_dataset_path_is_repo_relative_and_hides_user_profile():
     assert "private_user" not in rep_external.dataset_path
     assert "C:" not in rep_external.dataset_path
     assert rep_external.dataset_path == "custom_v1/intents.json"
+
+    for tilde_raw, expected_tilde_out in (
+        ("~/secret/custom_v1/intents.json", "custom_v1/intents.json"),
+        ("~private_user/custom_v1/intents.json", "custom_v1/intents.json"),
+        ("~/intents.json", "intents.json"),
+        (r"~\secret\custom_v1\intents.json", "custom_v1/intents.json"),
+    ):
+        rep_tilde = build_eval_report(
+            run_id="r1_2_path_tilde",
+            dataset_version="custom_v1",
+            dataset_path=tilde_raw,
+            execution_mode="mock_deterministic",
+            configured_providers={},
+            all_intents=[intent],
+            selected_intents=[intent],
+            evidences=[ev],
+            git_commit_sha="deadbeef",
+        )
+        assert "~" not in rep_tilde.dataset_path
+        assert "private_user" not in rep_tilde.dataset_path
+        assert rep_tilde.dataset_path == expected_tilde_out
 
 
 # ---------------------------------------------------------------------------

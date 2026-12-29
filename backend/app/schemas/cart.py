@@ -17,6 +17,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from app.schemas.catalog import ETABasis
+from app.schemas.restrictions import PendingClarificationSummary
 
 MAX_CART_ITEM_QUANTITY = 50
 MAX_MUTATION_ID_LENGTH = 128
@@ -38,6 +39,7 @@ CartErrorCode = Literal[
     "DIETARY_CONFLICT",
     "ALLERGEN_CONFLICT",
     "UNKNOWN_ALLERGEN_COVERAGE",
+    "AMBIGUOUS_SAFETY_CUE",
     "PRICE_CHANGED",
     "INVALID_MUTATION",
 ]
@@ -221,5 +223,6 @@ class CartResponse(BaseModel):
     cross_contamination_warning: bool = False
     active_diet: Optional[str] = None
     active_allergens: list[str] = Field(default_factory=list)
+    pending_clarification: Optional[PendingClarificationSummary] = None
     warnings: list[str] = Field(default_factory=list)
     idempotent_replay: bool = False

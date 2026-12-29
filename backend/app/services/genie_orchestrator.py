@@ -32,6 +32,7 @@ from app.ai.provider import (
     ToolResultMessage,
 )
 from app.ai.tool_registry import GENIE_TOOL_SCHEMAS, execute_genie_tool
+from app.auth.dependencies import AuthMethod
 from app.config import Settings
 from app.db.conversation_primitives import (
     ConversationBusyError,
@@ -43,8 +44,14 @@ from app.db.conversation_primitives import (
     release_turn_lease,
     renew_turn_lease,
 )
-from app.db.models import Conversation, ConversationMessage
-from app.services.cart_service import record_conversation_safety_constraints, view_cart
+from app.db.models import Cart, Conversation, ConversationMessage, User
+from app.services.cart_service import (
+    apply_partial_safety_clarification_update,
+    record_conversation_safety_constraints,
+    record_pending_safety_clarification,
+    resolve_safety_clarification,
+    view_cart,
+)
 from app.services.conversation_service import (
     build_system_prompt,
     decode_tool_result_payload,
@@ -53,7 +60,10 @@ from app.services.conversation_service import (
     load_turn_trimmed_history,
 )
 from app.services.profile_service import get_profile_for_user
-from app.services.safety_service import parse_constraints_from_text
+from app.services.safety_service import (
+    evaluate_clarification_resolution,
+    parse_constraints_from_text,
+)
 
 MAX_TOOL_CALLS_PER_TURN = 12
 TOOL_TIMEOUT_SECONDS = 10.0
@@ -176,12 +186,30 @@ class GenieOrchestrator:
         settings: Settings,
         tool_timeout_seconds: float = TOOL_TIMEOUT_SECONDS,
         max_tool_calls_per_turn: int = MAX_TOOL_CALLS_PER_TURN,
+        caller_auth_method: AuthMethod = "supabase_jwt",
+        caller_is_eval: bool = False,
     ) -> None:
         self._provider = provider
         self._session_factory_provider = session_factory_provider
         self._settings = settings
         self._tool_timeout_seconds = tool_timeout_seconds
         self._max_tool_calls_per_turn = max_tool_calls_per_turn
+        self._caller_auth_method = caller_auth_method
+        self._caller_is_eval = caller_is_eval
+
+    def _can_resolve_clarifications_in_chat(self, db: Session, user_id: uuid.UUID) -> bool:
+        """Never allow non-eval opaque MCP callers (or mismatched eval claims) to resolve human clarifications."""
+        if self._caller_auth_method == "supabase_jwt" and not self._caller_is_eval:
+            if isinstance(db, Session):
+                db_user = db.get(User, user_id)
+                return db_user is None or not db_user.is_eval
+            return True
+        if self._caller_auth_method == "opaque_token" and self._caller_is_eval:
+            if isinstance(db, Session):
+                db_user = db.get(User, user_id)
+                return db_user is not None and bool(db_user.is_eval)
+            return False
+        return False
 
     def _acquire(
         self,
@@ -213,26 +241,111 @@ class GenieOrchestrator:
         db: Session = self._session_factory_provider()()
         try:
             parsed_safety = parse_constraints_from_text(content) if content else None
-            if content:
-                ext_diet = parsed_safety.diet if parsed_safety else None
-                ext_allergens = parsed_safety.all_allergens if parsed_safety else []
-                if ext_diet is not None or ext_allergens:
-                    record_conversation_safety_constraints(
-                        db,
-                        user_id,
-                        conversation_id,
-                        diet=ext_diet,
-                        allergens=ext_allergens,
+            existing_cart_row = (
+                db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+                if isinstance(db, Session)
+                else None
+            )
+            existing_pending = (
+                existing_cart_row.pending_clarification
+                if existing_cart_row is not None
+                and isinstance(existing_cart_row.pending_clarification, dict)
+                else None
+            )
+
+            if content and parsed_safety is not None:
+                can_resolve_chat = self._can_resolve_clarifications_in_chat(db, user_id)
+                if existing_pending is not None and can_resolve_chat and not parsed_safety.needs_clarification:
+                    decision = evaluate_clarification_resolution(
+                        content, parsed_safety, existing_pending
                     )
+                    if decision.action == "confirm_restriction":
+                        resolve_safety_clarification(
+                            db,
+                            user_id,
+                            confirm=True,
+                            action="confirm_restriction",
+                            applies_to_order=(
+                                True if existing_pending.get("kind") == "third_party_scope" else None
+                            ),
+                            diet=decision.diet,
+                            allergens=list(decision.allergens),
+                            conversation_id=conversation_id,
+                        )
+                    elif decision.action == "dismiss":
+                        resolve_safety_clarification(
+                            db,
+                            user_id,
+                            confirm=True,
+                            action="dismiss_not_allergic",
+                            applies_to_order=(
+                                False if existing_pending.get("kind") == "third_party_scope" else None
+                            ),
+                            conversation_id=conversation_id,
+                        )
+                        if decision.diet is not None or decision.allergens:
+                            record_conversation_safety_constraints(
+                                db,
+                                user_id,
+                                conversation_id,
+                                diet=decision.diet,
+                                allergens=list(decision.allergens),
+                            )
+                    elif decision.action == "partial_update":
+                        apply_partial_safety_clarification_update(
+                            db,
+                            user_id,
+                            diet=decision.diet,
+                            confirmed_allergens=list(decision.allergens),
+                            remaining_candidates=list(decision.remaining_candidates),
+                            conversation_id=conversation_id,
+                        )
+                    elif decision.diet is not None or decision.allergens:
+                        record_conversation_safety_constraints(
+                            db,
+                            user_id,
+                            conversation_id,
+                            diet=decision.diet,
+                            allergens=list(decision.allergens),
+                        )
+                else:
+                    if parsed_safety.diet is not None or parsed_safety.all_allergens:
+                        record_conversation_safety_constraints(
+                            db,
+                            user_id,
+                            conversation_id,
+                            diet=parsed_safety.diet,
+                            allergens=parsed_safety.all_allergens,
+                        )
+                    if parsed_safety.needs_clarification and (existing_pending is None or can_resolve_chat):
+                        record_pending_safety_clarification(
+                            db,
+                            user_id,
+                            kind=parsed_safety.clarification_kind or "ambiguous_reaction",
+                            reason=parsed_safety.clarification_reason
+                            or "Ambiguous safety concern detected.",
+                            candidate_allergens=list(parsed_safety.clarification_candidates),
+                        )
+
             profile = get_profile_for_user(db, user_id)
             cart = view_cart(db, user_id)
             conv: Conversation | None = get_conversation_owned(db, conversation_id, user_id)
             sys_prompt = build_system_prompt(profile, cart, conv)
-            if parsed_safety is not None and parsed_safety.needs_clarification:
+            active_pending = getattr(cart, "pending_clarification", None)
+            clar_reason = (
+                active_pending.reason
+                if active_pending is not None
+                else (
+                    parsed_safety.clarification_reason
+                    if parsed_safety is not None and parsed_safety.needs_clarification
+                    else None
+                )
+            )
+            if clar_reason is not None:
                 sys_prompt = (
                     sys_prompt
                     + "\n\nSAFETY CLARIFICATION REQUIRED: "
-                    + (parsed_safety.clarification_reason or "Ambiguous safety concern detected.")
+                    + clar_reason
                     + " Ask the user to clarify exact allergens or dietary restrictions BEFORE "
                     + "recommending dishes, adding to cart, or previewing an order."
                 )
@@ -240,6 +353,25 @@ class GenieOrchestrator:
             return [ProviderMessage(role="system", content=sys_prompt), *history]
         finally:
             db.close()
+
+    def _get_pending_clarification_reason(self, user_id: uuid.UUID) -> str | None:
+        factory = self._session_factory_provider()
+        if factory is None:
+            return None
+        db: Session | None = factory()
+        if db is None:
+            return None
+        try:
+            if not isinstance(db, Session):
+                return None
+            cart = db.execute(select(Cart).where(Cart.user_id == user_id)).scalar_one_or_none()
+            if cart is not None and isinstance(cart.pending_clarification, dict):
+                reason = str(cart.pending_clarification.get("reason") or "").strip()
+                return reason or "Pending safety clarification requires confirmation."
+            return None
+        finally:
+            if hasattr(db, "close"):
+                db.close()
 
     def _renew(self, conversation_id: uuid.UUID, turn_id: uuid.UUID) -> bool:
         db: Session = self._session_factory_provider()()
@@ -453,11 +585,7 @@ class GenieOrchestrator:
         total_tools_executed = 0
         prior_completed_adds: set[tuple[str, int, str]] = set()
         parsed_turn_safety = parse_constraints_from_text(content) if content else None
-        pending_safety_clarification = (
-            parsed_turn_safety.clarification_reason
-            if parsed_turn_safety is not None and parsed_turn_safety.needs_clarification
-            else None
-        )
+        pending_safety_clarification: str | None = None
         try:
             if acq.status == "recovered":
                 total_tools_executed, prior_completed_adds = await anyio.to_thread.run_sync(
@@ -466,6 +594,21 @@ class GenieOrchestrator:
             messages = await anyio.to_thread.run_sync(
                 partial(self._load_context, conversation_id, user_id, content)
             )
+            db_pending_reason = await anyio.to_thread.run_sync(
+                self._get_pending_clarification_reason, user_id
+            )
+            if db_pending_reason is not None:
+                pending_safety_clarification = db_pending_reason
+            elif messages and messages[0].role == "system" and "SAFETY CLARIFICATION REQUIRED:" in (messages[0].content or ""):
+                pending_safety_clarification = (
+                    (parsed_turn_safety.clarification_reason if parsed_turn_safety else None)
+                    or "Ambiguous safety concern requires clarification."
+                )
+            elif parsed_turn_safety is not None and parsed_turn_safety.needs_clarification:
+                pending_safety_clarification = (
+                    parsed_turn_safety.clarification_reason
+                    or "Ambiguous safety concern requires clarification."
+                )
             max_iters = self._settings.ai_max_tool_iterations
 
             for iteration in range(1, max_iters + 1):
@@ -684,16 +827,18 @@ class GenieOrchestrator:
                     )
 
                     dup_add_key: tuple[str, int, str] | None = None
+                    is_cart_removal = False
                     if scoped_tc.name == "add_to_cart":
                         raw_dish = str(scoped_tc.arguments.get("dish_id", "")).strip()
                         raw_qty = scoped_tc.arguments.get("quantity")
                         raw_mode = str(scoped_tc.arguments.get("mode", "add")).strip().lower()
+                        is_cart_removal = raw_mode == "set" and raw_qty == 0
                         if raw_dish and isinstance(raw_qty, int) and not isinstance(raw_qty, bool) and raw_mode == "add":
                             dup_add_key = (raw_dish, raw_qty, raw_mode)
 
                     if (
                         pending_safety_clarification is not None
-                        and scoped_tc.name in ("add_to_cart", "preview_order")
+                        and (scoped_tc.name == "preview_order" or (scoped_tc.name == "add_to_cart" and not is_cart_removal))
                     ):
                         from app.ai.tool_registry import ToolExecutionResult
 

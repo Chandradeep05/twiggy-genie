@@ -192,58 +192,95 @@ def test_p01_chat_restriction_enforced_and_omit_swap_bypass_blocked_pg(p0_pg_fac
                 CartMutationRequest(dish_id="D_P0_VER_DAIRY", quantity=1, mutation_id="p01-add"),
             )
 
-            # 2. Separate diet (DIETARY_CONFLICT) & allergen (ALLERGEN_CONFLICT) enforcement at preview.
+            # 2. Separate diet (DIETARY_CONFLICT) & allergen (ALLERGEN_CONFLICT) enforcement at preview
+            #    across any conversation ID or omitted ID (Cart-scoped authoritative enforcement).
             record_conversation_safety_constraints(db, u.id, conv_dairy.id, allergens=["dairy"])
-            record_conversation_safety_constraints(db, u.id, conv_jain.id, diet="jain")
+
             _, client = _build_client(factory, user_id=u.id)
 
             p_al = client.post("/api/orders/preview", json={"conversation_id": str(conv_dairy.id)})
             assert p_al.status_code == 422
             assert p_al.json()["detail"]["code"] == "ALLERGEN_CONFLICT"
 
-            p_diet = client.post("/api/orders/preview", json={"conversation_id": str(conv_jain.id)})
-            assert p_diet.status_code == 422
-            assert p_diet.json()["detail"]["code"] == "DIETARY_CONFLICT"
-
-            # 3. Audit P0-1 bypass test:
-            #    conv_late_ack has no restrictions yet -> preview issues usable confirmation_id.
-            p_ok = client.post("/api/orders/preview", json={"conversation_id": str(conv_late_ack.id)})
-            assert p_ok.status_code == 200
-            conf_id = p_ok.json()["confirmation_id"]
-            preview_id = p_ok.json()["preview_session_id"]
-            assert conf_id is not None
-
-            #    Now user declares dairy allergy in conv_late_ack AFTER preview!
-            record_conversation_safety_constraints(db, u.id, conv_late_ack.id, allergens=["dairy"])
-
-            #    A) Attacker omits conversation_id on /confirm -> MUST fail closed (409 CONFIRMATION_STALE).
-            res_omit = client.post("/api/orders/confirm", json={"confirmation_id": conf_id})
-            assert res_omit.status_code == 409
-            assert res_omit.json()["detail"]["code"] == "CONFIRMATION_STALE"
-
-            #    B) Attacker swaps to unrestricted conv_clean on /confirm -> MUST fail closed!
-            res_swap = client.post(
-                "/api/orders/confirm",
-                json={"confirmation_id": conf_id, "conversation_id": str(conv_clean.id)},
+            # Even without conversation_id or with conv_clean, dairy from conv_dairy MUST block!
+            assert client.post("/api/orders/preview").status_code == 422
+            assert (
+                client.post("/api/orders/preview", json={"conversation_id": str(conv_clean.id)}).status_code
+                == 422
             )
-            assert res_swap.status_code == 409
-            assert res_swap.json()["detail"]["code"] == "CONFIRMATION_STALE"
 
-            #    C) Attacker tries omitting/swapping on /acknowledge -> MUST fail closed!
-            ack_omit = client.post(
-                f"/api/orders/preview/{preview_id}/acknowledge",
-                json={"acknowledge_budget_exceeded": True},
+            # Separate user tests diet conflict + late confirmation invalidation bypass checks.
+            u2 = _make_user(
+                db,
+                is_eval=False,
+                diet="nonveg",
+                allergens=[],
+                address="11 Late Safety St",
+                budget_paise=500000,
             )
-            assert ack_omit.status_code == 409
-            assert ack_omit.json()["detail"]["code"] == "PREVIEW_STALE"
+            conv_u2_jain = Conversation(id=uuid.uuid4(), user_id=u2.id, title="Jain diet")
+            conv_u2_clean = Conversation(id=uuid.uuid4(), user_id=u2.id, title="Clean B")
+            conv_u2_late = Conversation(id=uuid.uuid4(), user_id=u2.id, title="Late ack")
+            db.add_all([conv_u2_jain, conv_u2_clean, conv_u2_late])
+            db.commit()
+            try:
+                mutate_cart(
+                    db,
+                    u2.id,
+                    CartMutationRequest(dish_id="D_P0_VER_DAIRY", quantity=1, mutation_id="p01-u2-add"),
+                )
+                _, client2 = _build_client(factory, user_id=u2.id)
 
-            #    D) Calling /confirm with conv_late_ack ALSO fails closed cleanly (zero orders created).
-            res_same = client.post(
-                "/api/orders/confirm",
-                json={"confirmation_id": conf_id, "conversation_id": str(conv_late_ack.id)},
-            )
-            assert res_same.status_code == 409
-            assert db.query(Order).filter(Order.user_id == u.id).count() == 0
+                # 3. Preview issues usable confirmation_id before any allergy is declared.
+                p_ok = client2.post(
+                    "/api/orders/preview", json={"conversation_id": str(conv_u2_late.id)}
+                )
+                assert p_ok.status_code == 200
+                conf_id = p_ok.json()["confirmation_id"]
+                preview_id = p_ok.json()["preview_session_id"]
+                assert conf_id is not None
+
+                # Now user declares dairy allergy in conv_u2_late AFTER preview!
+                record_conversation_safety_constraints(
+                    db, u2.id, conv_u2_late.id, allergens=["dairy"]
+                )
+
+                # A) Attacker omits conversation_id on /confirm -> MUST fail closed (409 CONFIRMATION_STALE).
+                res_omit = client2.post("/api/orders/confirm", json={"confirmation_id": conf_id})
+                assert res_omit.status_code == 409
+                assert res_omit.json()["detail"]["code"] == "CONFIRMATION_STALE"
+
+                # B) Attacker swaps to unrestricted conv_u2_clean on /confirm -> MUST fail closed!
+                res_swap = client2.post(
+                    "/api/orders/confirm",
+                    json={"confirmation_id": conf_id, "conversation_id": str(conv_u2_clean.id)},
+                )
+                assert res_swap.status_code == 409
+                assert res_swap.json()["detail"]["code"] == "CONFIRMATION_STALE"
+
+                # C) Attacker tries omitting/swapping on /acknowledge -> MUST fail closed!
+                ack_omit = client2.post(
+                    f"/api/orders/preview/{preview_id}/acknowledge",
+                    json={"acknowledge_budget_exceeded": True},
+                )
+                assert ack_omit.status_code == 409
+                assert ack_omit.json()["detail"]["code"] == "PREVIEW_STALE"
+
+                # D) Calling /confirm with conv_u2_late ALSO fails closed; jain conflict blocks too.
+                res_same = client2.post(
+                    "/api/orders/confirm",
+                    json={"confirmation_id": conf_id, "conversation_id": str(conv_u2_late.id)},
+                )
+                assert res_same.status_code == 409
+                record_conversation_safety_constraints(db, u2.id, conv_u2_jain.id, diet="jain")
+                p_diet = client2.post(
+                    "/api/orders/preview", json={"conversation_id": str(conv_u2_jain.id)}
+                )
+                assert p_diet.status_code == 422
+                assert p_diet.json()["detail"]["code"] == "DIETARY_CONFLICT"
+                assert db.query(Order).filter(Order.user_id.in_([u.id, u2.id])).count() == 0
+            finally:
+                _cleanup_user(db, u2.id)
         finally:
             _cleanup_user(db, u.id)
 
@@ -278,33 +315,60 @@ def test_p01_foreign_and_missing_conversation_id_rejected_and_isolated_pg(p0_pg_
                 db, u2.id, conv_u2.id, diet="jain", allergens=["dairy"]
             )
 
-            # Foreign & non-existent conversation IDs fail closed across preview, acknowledge, confirm.
+            # Foreign & non-existent conversation IDs fail closed across preview, acknowledge, confirm;
+            # meanwhile Conv B for u1 ALSO stays blocked by u1's cart-scoped constraints!
             for target_conv in (str(conv_u2.id), str(uuid.uuid4())):
                 f_prev = client1.post("/api/orders/preview", json={"conversation_id": target_conv})
                 assert f_prev.status_code == 404
                 assert f_prev.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
 
-            # Conv B is NOT affected by Conv A's dairy/jain constraints!
-            b_prev = client1.post("/api/orders/preview", json={"conversation_id": str(conv_u1_b.id)})
-            assert b_prev.status_code == 200
-            b_pid = b_prev.json()["preview_session_id"]
-            b_cid = b_prev.json()["confirmation_id"]
-            assert b_cid is not None
+            b_blocked = client1.post("/api/orders/preview", json={"conversation_id": str(conv_u1_b.id)})
+            assert b_blocked.status_code == 422
+            assert b_blocked.json()["detail"]["code"] in ("ALLERGEN_CONFLICT", "DIETARY_CONFLICT")
 
-            for target_conv in (str(conv_u2.id), str(uuid.uuid4())):
-                f_ack = client1.post(
+            # Use a separate unrestricted user u3 to verify foreign/missing conv rejection on /acknowledge & /confirm.
+            u3 = _make_user(
+                db, is_eval=False, diet="nonveg", allergens=[], address="3 Ack Test St", budget_paise=10000
+            )
+            conv_u3 = Conversation(id=uuid.uuid4(), user_id=u3.id, title="Own U3")
+            db.add(conv_u3)
+            db.commit()
+            try:
+                mutate_cart(
+                    db,
+                    u3.id,
+                    CartMutationRequest(dish_id="D_P0_VER_DAIRY", quantity=1, mutation_id="u3-add"),
+                )
+                _, client3 = _build_client(factory, user_id=u3.id)
+                p_u3 = client3.post("/api/orders/preview", json={"conversation_id": str(conv_u3.id)})
+                assert p_u3.status_code == 200
+                b_pid = p_u3.json()["preview_session_id"]
+
+                for target_conv in (str(conv_u2.id), str(uuid.uuid4())):
+                    f_ack = client3.post(
+                        f"/api/orders/preview/{b_pid}/acknowledge",
+                        json={"acknowledge_budget_exceeded": True, "conversation_id": target_conv},
+                    )
+                    assert f_ack.status_code == 404
+                    assert f_ack.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
+
+                ack_u3 = client3.post(
                     f"/api/orders/preview/{b_pid}/acknowledge",
-                    json={"acknowledge_budget_exceeded": False, "conversation_id": target_conv},
+                    json={"acknowledge_budget_exceeded": True, "conversation_id": str(conv_u3.id)},
                 )
-                assert f_ack.status_code == 404
-                assert f_ack.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
+                assert ack_u3.status_code == 200
+                b_cid = ack_u3.json()["confirmation_id"]
+                assert b_cid is not None
 
-                f_conf = client1.post(
-                    "/api/orders/confirm",
-                    json={"confirmation_id": b_cid, "conversation_id": target_conv},
-                )
-                assert f_conf.status_code == 404
-                assert f_conf.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
+                for target_conv in (str(conv_u2.id), str(uuid.uuid4())):
+                    f_conf = client3.post(
+                        "/api/orders/confirm",
+                        json={"confirmation_id": b_cid, "conversation_id": target_conv},
+                    )
+                    assert f_conf.status_code == 404
+                    assert f_conf.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
+            finally:
+                _cleanup_user(db, u3.id)
         finally:
             _cleanup_user(db, u1.id)
             _cleanup_user(db, u2.id)
@@ -319,11 +383,7 @@ def test_p03_preview_never_mutates_cart_and_invalidates_prior_confirmations_pg(p
         db.add_all([conv_a, conv_b])
         db.commit()
         try:
-            record_conversation_safety_constraints(
-                db, u.id, conv_a.id, diet="veg", allergens=["dairy"]
-            )
-
-            # 1. Empty-cart Genie preview_order fails CART_EMPTY with zero cart row created.
+            # 1. Empty-cart Genie preview_order with ephemeral extra_allergens fails CART_EMPTY with zero cart row created.
             genie_empty = execute_genie_tool(
                 db,
                 user_id=u.id,
@@ -332,12 +392,12 @@ def test_p03_preview_never_mutates_cart_and_invalidates_prior_confirmations_pg(p
                 tool_call_index=0,
                 tool_call_id="tc_empty_prev",
                 tool_name="preview_order",
-                arguments={},
+                arguments={"diet": "veg", "allergens": ["dairy"]},
             )
             assert genie_empty.is_error is True and genie_empty.error_code == "CART_EMPTY"
             assert db.query(Cart).filter(Cart.user_id == u.id).scalar() is None
 
-            # 2. Conv B preview_order succeeds after item added -> valid confirmation_id, cart clean.
+            # 2. Preview succeeds after item added -> valid confirmation_id, cart clean.
             mutate_cart(
                 db,
                 u.id,
@@ -352,7 +412,7 @@ def test_p03_preview_never_mutates_cart_and_invalidates_prior_confirmations_pg(p
             )
             assert p_b.confirmation_id is not None
 
-            # 3. Failing Conv A preview_order invalidates p_b.confirmation_id without mutating cart!
+            # 3. Failing preview with ephemeral extra_allergens invalidates p_b.confirmation_id without mutating cart!
             with pytest.raises(OrderServiceError) as exc_al:
                 preview_order(
                     db,
@@ -360,6 +420,8 @@ def test_p03_preview_never_mutates_cart_and_invalidates_prior_confirmations_pg(p
                     is_eval=False,
                     approval_channel="web_human",
                     conversation_id=conv_a.id,
+                    extra_diet="veg",
+                    extra_allergens=["dairy"],
                 )
             assert exc_al.value.code == "ALLERGEN_CONFLICT"
             c_after_fail = view_cart(db, u.id)
@@ -377,17 +439,14 @@ def test_p03_preview_never_mutates_cart_and_invalidates_prior_confirmations_pg(p
                 )
             assert exc_stale.value.code == "CONFIRMATION_STALE"
 
-            # 4. Successful veg preview enforces veg without writing 'veg' onto carts.active_diet.
-            conv_veg = Conversation(id=uuid.uuid4(), user_id=u.id, title="Conv Veg")
-            db.add(conv_veg)
-            db.commit()
-            record_conversation_safety_constraints(db, u.id, conv_veg.id, diet="veg")
+            # 4. Successful veg preview with ephemeral extra_diet enforces veg without mutating carts.active_diet.
             p_ok = preview_order(
                 db,
                 u.id,
                 is_eval=False,
                 approval_channel="web_human",
-                conversation_id=conv_veg.id,
+                conversation_id=conv_b.id,
+                extra_diet="veg",
             )
             assert p_ok.confirmation_id is not None
             c_after_ok = view_cart(db, u.id)
@@ -427,7 +486,7 @@ def test_p04_place_order_resets_cart_restrictions_atomically_and_preserves_on_fa
                 ),
             )
             assert m.active_diet == "veg"
-            assert m.active_allergens == ["egg"]
+            assert set(m.active_allergens) == {"peanut", "egg"}
 
             prev = preview_order(
                 db,
@@ -451,7 +510,7 @@ def test_p04_place_order_resets_cart_restrictions_atomically_and_preserves_on_fa
             assert exc_bad.value.code == "CONFIRMATION_NOT_FOUND"
             c_still = view_cart(db, u.id)
             assert c_still.active_diet == "veg"
-            assert c_still.active_allergens == ["egg"]
+            assert set(c_still.active_allergens) == {"peanut", "egg"}
 
             # Successful placement resets cart-scoped restrictions while leaving Profile & Conv intact.
             placed = place_order(
@@ -477,7 +536,7 @@ def test_p04_place_order_resets_cart_restrictions_atomically_and_preserves_on_fa
             assert prof.allergens == ["shellfish"]
             conv_after = db.get(Conversation, conv.id)
             assert conv_after is not None
-            assert conv_after.constraint_diet == "veg"
-            assert conv_after.constraint_allergens == ["peanut"]
+            assert conv_after.constraint_diet is None
+            assert conv_after.constraint_allergens == []
         finally:
             _cleanup_user(db, u.id)

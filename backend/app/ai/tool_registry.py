@@ -9,7 +9,6 @@ Security boundary (DEC-11):
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import logging
 import uuid
@@ -23,10 +22,8 @@ from app.ai.provider import ToolSchema
 from app.schemas.cart import CartMutationMode, CartMutationRequest
 from app.services.cart_service import (
     CartServiceError,
-    get_conversation_safety_constraints,
     get_effective_safety_constraints,
     mutate_cart,
-    record_conversation_safety_constraints,
     view_cart,
 )
 from app.services.catalog_service import (
@@ -45,7 +42,6 @@ from app.services.order_service import (
 from app.services.order_service import cancel_order as order_cancel_order
 from app.services.order_service import preview_order as order_preview_order
 from app.services.profile_service import get_profile_for_user
-from app.services.safety_service import merge_allergens, merge_strictest_diet
 
 logger = logging.getLogger("twiggy.genie.tools")
 
@@ -588,35 +584,16 @@ def execute_genie_tool(
                 if client_turn_id is not None and client_turn_id.strip()
                 else str(turn_id)
             )
-            conv_diet, conv_allergens = get_conversation_safety_constraints(
-                db, user_id, conversation_id
-            )
-            merged_diet = merge_strictest_diet(conv_diet, args.diet)
-            merged_allergens = merge_allergens(conv_allergens, list(args.allergens))
             mut_req = CartMutationRequest(
                 dish_id=args.dish_id,
                 quantity=args.quantity,
                 mode=args.mode,
                 mutation_id=deterministic_mutation_id(conversation_id, turn_key, tool_call_index),
                 expected_version=args.expected_version,
-                diet=merged_diet,
-                allergens=merged_allergens,
+                diet=args.diet,
+                allergens=list(args.allergens),
             )
-            mut_kwargs: dict[str, Any] = {}
-            if "persist_session_constraints_on_error" in inspect.signature(mutate_cart).parameters:
-                mut_kwargs["persist_session_constraints_on_error"] = False
-            try:
-                res = mutate_cart(db, user_id, mut_req, **mut_kwargs)
-            except CartServiceError:
-                if args.diet is not None or args.allergens:
-                    record_conversation_safety_constraints(
-                        db,
-                        user_id,
-                        conversation_id,
-                        diet=args.diet,
-                        allergens=list(args.allergens),
-                    )
-                raise
+            res = mutate_cart(db, user_id, mut_req)
             return ToolExecutionResult(
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,

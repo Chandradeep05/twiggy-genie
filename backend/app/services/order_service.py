@@ -55,6 +55,7 @@ from app.services.cart_service import (
     _effective_profile_safety,
     _fetch_restaurant_safe,
     _lock_cart_items,
+    _sync_user_conversation_mirrors_locked,
     invalidate_cart_previews_and_confirmations,
 )
 from app.services.eta_service import calculate_eta, is_restaurant_open_at
@@ -153,29 +154,31 @@ def derive_order_status(
     return "DELIVERED"
 
 
-def _resolve_owned_conversation_safety(
+def _validate_owned_conversation(
     db: Session,
     user_id: uuid.UUID,
     conversation_id: Optional[uuid.UUID],
-) -> tuple[Optional[str], list[str]]:
-    """Validate ownership of ``conversation_id`` under row lock and return its safety constraints."""
+) -> None:
+    """Validate ownership of optional client-provided ``conversation_id``.
+
+    Checkout safety never depends on ``conversation_id`` (restrictions live
+    authoritatively on ``Profile`` + ``Cart``); invalid or foreign IDs are still
+    rejected deterministically with ``404 CONVERSATION_NOT_FOUND``.
+    """
     if conversation_id is None:
-        return None, []
-    conv = db.execute(
-        select(Conversation)
-        .where(
+        return
+    conv_id = db.execute(
+        select(Conversation.id).where(
             Conversation.id == conversation_id,
             Conversation.user_id == user_id,
         )
-        .with_for_update()
     ).scalar_one_or_none()
-    if conv is None:
+    if conv_id is None:
         raise OrderServiceError(
             "CONVERSATION_NOT_FOUND",
             "Conversation not found.",
             http_status=404,
         )
-    return conv.constraint_diet, list(conv.constraint_allergens or [])
 
 
 def _validate_cart_for_checkout(
@@ -191,6 +194,18 @@ def _validate_cart_for_checkout(
 ):
     if not items or cart.restaurant_id is None:
         raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
+
+    pending_clar = getattr(cart, "pending_clarification", None)
+    if isinstance(pending_clar, dict) and str(pending_clar.get("reason") or "").strip():
+        raise OrderServiceError(
+            "AMBIGUOUS_SAFETY_CUE",
+            (
+                str(pending_clar.get("reason"))
+                + " Please resolve this safety clarification explicitly before previewing or placing an order."
+            ),
+            http_status=422,
+            details={"clarification_kind": str(pending_clar.get("kind") or "ambiguous_reaction")},
+        )
 
     rest = _fetch_restaurant_safe(db, cart.restaurant_id)
     if rest is None or not is_restaurant_open_at(
@@ -456,6 +471,7 @@ def _invalidate_locked_cart_on_checkout_failure(
         "DIETARY_CONFLICT",
         "ALLERGEN_CONFLICT",
         "UNKNOWN_ALLERGEN_COVERAGE",
+        "AMBIGUOUS_SAFETY_CUE",
         "DISH_UNAVAILABLE",
         "RESTAURANT_CLOSED",
     ):
@@ -496,7 +512,10 @@ def preview_order(
     try:
         # Lock strictly in carts -> cart_items -> conversations order.
         cart = db.execute(
-            select(Cart).where(Cart.user_id == user_id).with_for_update()
+            select(Cart)
+            .where(Cart.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if cart is not None:
             locked_cart_id = cart.id
@@ -504,11 +523,9 @@ def preview_order(
         else:
             items = []
 
-        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
-            db, user_id, conversation_id
-        )
-        effective_extra_diet = merge_strictest_diet(conv_diet, req_diet)
-        effective_extra_allergens = merge_allergens(conv_allergens, req_allergens)
+        _validate_owned_conversation(db, user_id, conversation_id)
+        effective_extra_diet = req_diet
+        effective_extra_allergens = req_allergens
 
         if cart is None or cart.restaurant_id is None or not items:
             raise OrderServiceError("CART_EMPTY", "Cart is empty.", http_status=422)
@@ -651,12 +668,15 @@ def acknowledge_preview(
     )
     locked_cart_id: Optional[uuid.UUID] = None
     try:
-        # Lock order: carts -> cart_items -> order_preview_sessions -> conversations
+        # Lock order: carts -> cart_items -> order_preview_sessions
         cart = db.execute(
-            select(Cart).where(Cart.user_id == user_id).with_for_update()
+            select(Cart)
+            .where(Cart.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if cart is None:
-            _resolve_owned_conversation_safety(db, user_id, resolved_conv_id)
+            _validate_owned_conversation(db, user_id, resolved_conv_id)
             raise OrderServiceError("PREVIEW_NOT_FOUND", "Preview session not found.", http_status=404)
 
         locked_cart_id = cart.id
@@ -670,10 +690,9 @@ def acknowledge_preview(
                 OrderPreviewSession.cart_id == cart.id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
-        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
-            db, user_id, resolved_conv_id
-        )
+        _validate_owned_conversation(db, user_id, resolved_conv_id)
 
         if session_row is None:
             raise OrderServiceError("PREVIEW_NOT_FOUND", "Preview session not found.", http_status=404)
@@ -725,8 +744,6 @@ def acknowledge_preview(
             items,
             profile,
             now,
-            extra_diet=conv_diet,
-            extra_allergens=conv_allergens,
         )
 
         if total_paise != session_row.total_paise or cart.restaurant_id != session_row.restaurant_id:
@@ -761,6 +778,7 @@ def acknowledge_preview(
                     Confirmation.invalidated_at.is_(None),
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             ).scalar_one_or_none()
             if existing_conf is not None and _utcnow(existing_conf.expires_at) > now:
                 confirmation_id = existing_conf.id
@@ -819,12 +837,15 @@ def place_order(
     )
     locked_cart_id: Optional[uuid.UUID] = None
     try:
-        # Lock order: carts -> cart_items -> confirmations -> conversations
+        # Lock order: carts -> cart_items -> confirmations
         cart = db.execute(
-            select(Cart).where(Cart.user_id == user_id).with_for_update()
+            select(Cart)
+            .where(Cart.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if cart is None:
-            _resolve_owned_conversation_safety(db, user_id, resolved_conv_id)
+            _validate_owned_conversation(db, user_id, resolved_conv_id)
             raise OrderServiceError(
                 "CONFIRMATION_NOT_FOUND", "Confirmation not found.", http_status=404
             )
@@ -840,10 +861,9 @@ def place_order(
                 Confirmation.cart_id == cart.id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
-        conv_diet, conv_allergens = _resolve_owned_conversation_safety(
-            db, user_id, resolved_conv_id
-        )
+        _validate_owned_conversation(db, user_id, resolved_conv_id)
 
         if conf is None:
             raise OrderServiceError(
@@ -915,8 +935,6 @@ def place_order(
             items,
             profile,
             now,
-            extra_diet=conv_diet,
-            extra_allergens=conv_allergens,
         )
 
         if (
@@ -998,6 +1016,9 @@ def place_order(
         cart.version = cart.version + 1
         cart.updated_at = now
         invalidate_cart_previews_and_confirmations(db, cart.id, now_utc=now)
+        _sync_user_conversation_mirrors_locked(
+            db, user_id, clear_diet=True, clear_allergens=True
+        )
 
         try:
             db.commit()
@@ -1100,6 +1121,7 @@ def cancel_order(
             select(Order)
             .where(Order.id == order_id, Order.user_id == user_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if order is None:
             raise OrderServiceError("ORDER_NOT_FOUND", "Order not found.", http_status=404)

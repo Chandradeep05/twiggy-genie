@@ -28,7 +28,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -391,18 +391,38 @@ _CLARIFICATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _format_repo_relative_dataset_path(raw_path: str | Path) -> str:
     """Return a repo-relative POSIX path (never expose OS usernames or home dirs)."""
-    path = Path(raw_path)
-    try:
-        resolved = path.resolve()
-        repo_resolved = REPO_ROOT.resolve()
-        if resolved.is_relative_to(repo_resolved):
-            return resolved.relative_to(repo_resolved).as_posix()
-    except (OSError, ValueError):
-        pass
-    # Fall back to compact parent/filename only (no absolute directory prefix).
-    if path.parent.name and path.name:
-        return f"{path.parent.name}/{path.name}"
-    return path.name or "intents.json"
+    raw_str = str(raw_path)
+    win_candidate = PureWindowsPath(raw_str)
+    fallback: PurePosixPath | PureWindowsPath | Path
+    if raw_str.startswith("~"):
+        # Never interpret "~..." relative to REPO_ROOT or leak "~username" in reports.
+        tilde_path: PurePosixPath | PureWindowsPath = (
+            win_candidate if "\\" in raw_str else PurePosixPath(raw_str)
+        )
+        parent_name = tilde_path.parent.name
+        if parent_name and not parent_name.startswith("~") and tilde_path.name:
+            return f"{parent_name}/{tilde_path.name}"
+        return tilde_path.name or "intents.json"
+    if os.name != "nt" and (
+        isinstance(raw_path, PureWindowsPath) or "\\" in raw_str or bool(win_candidate.drive)
+    ):
+        # Avoid POSIX Path.resolve() treating Windows backslashes/drive letters as cwd-relative filenames.
+        fallback = win_candidate
+    elif os.name == "nt" and raw_str.startswith("/"):
+        fallback = PurePosixPath(raw_str)
+    else:
+        path = Path(raw_path)
+        try:
+            resolved = path.resolve()
+            repo_resolved = REPO_ROOT.resolve()
+            if resolved.is_relative_to(repo_resolved):
+                return resolved.relative_to(repo_resolved).as_posix()
+        except (OSError, ValueError):
+            pass
+        fallback = path
+    if fallback.parent.name and fallback.name:
+        return f"{fallback.parent.name}/{fallback.name}"
+    return fallback.name or "intents.json"
 
 
 def _mandatory_order_fees_paise() -> int | None:
@@ -3497,6 +3517,8 @@ async def run_live_evaluation(
                 session_factory_provider=lambda: factory,
                 settings=settings,
                 tracker=tracker,
+                caller_auth_method="opaque_token",
+                caller_is_eval=True,
             )
 
             # Single evaluation-clock scope covering the complete intent lifecycle:

@@ -21,7 +21,12 @@ from sqlalchemy.orm import Session
 from app.ai.gemini_provider import GeminiProvider
 from app.ai.groq_provider import GroqProvider
 from app.ai.provider import AIProvider, FallbackAIProvider, get_default_circuit_breaker
-from app.auth.dependencies import AuthenticatedUser, get_current_user, get_current_user_short_lived
+from app.auth.dependencies import (
+    AuthenticatedUser,
+    get_current_user,
+    get_current_user_jwt_only,
+    get_current_user_short_lived,
+)
 from app.config import Settings, get_settings
 from app.db.conversation_primitives import hash_turn_content
 from app.db.models import Conversation, ConversationMessage
@@ -197,12 +202,25 @@ def _precheck_conversation_turn(
         )
 
 
+def _require_web_jwt_for_chat(user: AuthenticatedUser) -> None:
+    """Enforce Supabase web-JWT human authority on chat mutations and restriction deletions."""
+    if user.auth_method != "supabase_jwt" or user.is_eval:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "HUMAN_APPROVAL_REQUIRED",
+                "message": "Web chat conversations and safety controls require an authenticated Supabase user session.",
+            },
+        )
+
+
 @router.post("", response_model=ConversationResponse, status_code=status.HTTP_201_CREATED)
 def post_create_conversation(
     payload: ConversationCreateRequest,
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ConversationResponse:
+    _require_web_jwt_for_chat(user)
     conv = create_conversation(db, user.user_id, title=payload.title)
     return _to_conv_response(conv)
 
@@ -259,6 +277,7 @@ def delete_conversation(
     user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
+    _require_web_jwt_for_chat(user)
     deleted = delete_conversation_owned(db, conversation_id, user.user_id)
     if not deleted:
         raise HTTPException(
@@ -274,7 +293,7 @@ def delete_conversation_restrictions(
     clear_diet: bool = Query(default=True),
     clear_allergens: bool = Query(default=True),
     allergen: list[str] | None = Query(default=None),
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser = Depends(get_current_user_jwt_only),
     db: Session = Depends(get_db),
 ) -> ConversationResponse:
     """Explicitly retract temporary restrictions stored on the owned conversation."""
@@ -304,6 +323,8 @@ async def post_conversation_message(
     provider: AIProvider = Depends(get_genie_provider),
     session_factory: Any = Depends(get_session_factory_dep),
 ) -> StreamingResponse:
+    _require_web_jwt_for_chat(user)
+
     def _run_precheck() -> None:
         with session_factory() as precheck_db:
             _precheck_conversation_turn(precheck_db, conversation_id, user.user_id, payload)
@@ -314,6 +335,8 @@ async def post_conversation_message(
         provider=provider,
         session_factory_provider=lambda: session_factory,
         settings=settings,
+        caller_auth_method=user.auth_method,
+        caller_is_eval=user.is_eval,
     )
 
     async def _event_stream() -> AsyncIterator[str]:

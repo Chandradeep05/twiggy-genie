@@ -263,6 +263,11 @@ def build_system_prompt(
     cart_constraints = {
         "active_diet": cart.active_diet,
         "active_allergens": list(cart.active_allergens or []),
+        "pending_clarification": (
+            cart.pending_clarification.model_dump(mode="json")
+            if getattr(cart, "pending_clarification", None) is not None
+            else None
+        ),
     }
     cart_summary = {
         "version": cart.version,
@@ -308,12 +313,16 @@ def build_system_prompt(
         "or bypassing any dietary or allergen restriction, and suggest relaxing only non-safety "
         "filters (e.g., budget, cuisine, delivery window, or open_only).\n"
         "- Safety restriction scopes: Permanent account preferences live on the user's Profile; "
-        "temporary chat preferences apply only to this conversation; one-off filters on "
+        "temporary dietary/allergen restrictions live on the user's active session/cart (and "
+        "remain enforced across conversation switches or deletion until explicitly cleared via "
+        "UI Clear controls / REST, cart clear, or completed order placement); one-off filters on "
         "search_restaurants/get_menu apply only to that single search and never alter the user's "
-        "profile or other conversations. Always respect Persistent profile, Temporary conversation, "
-        "and Active cart constraints together; never weaken them. If the user explicitly wants to "
-        "remove or edit a permanent profile restriction or clear a temporary conversation/cart "
-        "restriction, guide them to the Profile page or the active restriction Clear control in the UI.\n"
+        "profile or active cart rules. Always respect Persistent profile, Active cart, and "
+        "Temporary conversation restrictions together; never weaken them. If a pending safety "
+        "clarification is active, do NOT add dishes or preview orders until the user explicitly "
+        "clarifies exact allergens/dietary scope. If the user explicitly wants to remove or edit a "
+        "permanent profile restriction or clear a temporary cart restriction, guide them to the "
+        "Profile page or the active restriction Clear control in the UI.\n"
         "- Before calling add_to_cart, inspect Live cart and prior tool results in this "
         "conversation. Never repeat an add_to_cart mutation that already succeeded in an earlier "
         "turn or before a timeout/recovery unless the user explicitly asks to add more or change "
